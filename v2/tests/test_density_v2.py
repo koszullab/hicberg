@@ -345,21 +345,46 @@ def test_fill_masked_by_diagonal_follows_the_distance():
 
 
 def test_fill_masked_lines_trans_band():
-    """Trans block with a wide masked band of rows and of columns (centromeres): rows, columns and
-    the band x band corner interpolated linearly from the flanks (the adaptive Gaussian left 1
-    inside wide bands, 2026-12-01)."""
+    """Trans block with masked bands of rows and columns: filled between the mean profiles of the
+    flanks; the band x band corner takes the flank x flank values (2026-12-01)."""
     import density_v2 as dv
-    z = np.ones((10, 8))
-    z[2, :] = 3.0                          # row just above the masked band (rows 3-6)
-    z[7, :] = 5.0                          # row just below
-    bad_r = np.zeros(10, bool); bad_r[3:7] = True
-    bad_c = np.zeros(8, bool); bad_c[4:6] = True
-    z[bad_r, :] = 1.0; z[:, bad_c] = 1.0   # what the smoothing leaves inside the bands
-    z[2, bad_c] = 3.0; z[7, bad_c] = 5.0
-    out = dv.fill_masked_lines(z, bad_r, bad_c)
-    assert np.allclose(out[3:7, 0], [3.4, 3.8, 4.2, 4.6])          # linear between rows 2 and 7
-    assert np.allclose(out[3:7, 4], out[3:7, 3]) and np.allclose(out[3:7, 5], out[3:7, 6])
-    assert np.allclose(out[~bad_r][:, ~bad_c], z[~bad_r][:, ~bad_c])  # valid pixels unchanged
-    edge = np.zeros(10, bool); edge[:2] = True                      # band at the chromosome end
-    out2 = dv.fill_masked_lines(np.arange(80, dtype=float).reshape(10, 8), edge, np.zeros(8, bool))
-    assert np.allclose(out2[0], out2[2]) and np.allclose(out2[1], out2[2])   # constant beyond the last valid row
+    z = np.ones((20, 12))
+    z[0:5, :] = 2.0                         # flank above the masked rows 5-14
+    z[15:20, :] = 4.0                       # flank below
+    bad_r = np.zeros(20, bool); bad_r[5:15] = True
+    bad_c = np.zeros(12, bool); bad_c[4:8] = True
+    z[bad_r, :] = 1.0; z[:, bad_c] = 1.0
+    z[0:5, 0:4] = 6.0; z[0:5, 8:12] = 6.0   # flank x flank enriched
+    out = dv.fill_masked_lines(z, bad_r, bad_c, flank=5)
+    t = np.arange(1, 11) / 11
+    assert np.allclose(out[5:15, 0], (1 - t) * 6.0 + t * 4.0)       # between the two flank means
+    assert np.allclose(out[0:5, 4:8], 6.0)                           # flank rows x masked columns
+    assert (out[5:15, 4:8] > 1.5).all()                              # corner no longer 1
+    assert np.allclose(out[~bad_r][:, ~bad_c], z[~bad_r][:, ~bad_c])
+    edge = np.zeros(20, bool); edge[:3] = True                       # band at the chromosome end
+    out2 = dv.fill_masked_lines(np.arange(240, dtype=float).reshape(20, 12), edge, np.zeros(12, bool), flank=2)
+    assert np.allclose(out2[0], np.arange(240, dtype=float).reshape(20, 12)[3:5].mean(axis=0))
+
+
+def test_fill_masked_lines_skips_poorly_mappable_rows():
+    """Rows with a low mappable weight (islands inside a band) are filled too and are not used as
+    anchors: the band takes the values of the well-mappable flanks."""
+    import density_v2 as dv
+    z = np.ones((9, 3)); z[0] = 2.0; z[8] = 4.0
+    bad = np.zeros(9, bool); bad[1:4] = True; bad[5:8] = True       # row 4: island inside the band
+    w = np.ones(9); w[4] = 0.05
+    out = dv.fill_masked_lines(z, bad, np.zeros(3, bool), w, None, flank=1)
+    assert np.allclose(out[1:8, 0], 2 + 2 * np.arange(1, 8) / 8)     # one run 1-7 between rows 0 and 8
+
+
+def test_fill_masked_lines_merges_islands_of_large_bands_only():
+    """A small mappable island inside a large band is filled (merged); the mappable rows between small
+    runs (segmental duplications) are kept."""
+    import density_v2 as dv
+    z = np.arange(200, dtype=float)[:, None] * np.ones((1, 2))
+    bad = np.zeros(200, bool)
+    bad[20:60] = True; bad[63:100] = True              # large band with a 3-row island (60-62)
+    bad[150:153] = True; bad[156:159] = True           # two small runs, 3 rows apart
+    out = dv.fill_masked_lines(z, bad, np.zeros(2, bool), flank=5, gap=10, big=20)
+    assert not np.allclose(out[60:63, 0], z[60:63, 0])  # island filled
+    assert np.allclose(out[153:156, 0], z[153:156, 0])  # rows between the small runs kept

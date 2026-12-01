@@ -485,21 +485,52 @@ def _interp_weights(bad):
     return miss, left, right, w_left
 
 
-def fill_masked_lines(z, bad_r, bad_c):
-    """Trans block z: masked rows filled by linear interpolation, column by column, between the
-    nearest valid rows above and below (constant beyond the first / last one), then masked columns
-    the same way between the nearest valid columns; a masked row x masked column pixel (e.g.
-    centromere x centromere) thus takes the values of the flanking rows and columns. The adaptive
-    Gaussian does not carry the flanks into bands of ~20 Mb (human centromeres): their density was 1
-    in the middle of the band, so the centromere-centromere enrichment seen at the edges was lost
-    (2026-12-01). Without any valid row (column): unchanged."""
+def fill_masked_lines(z, bad_r, bad_c, w_r=None, w_c=None, min_weight=0.5, flank=100, gap=40, big=20):
+    """Trans block z: runs of rows that are masked OR poorly mappable (weight < min_weight: islands
+    inside the arrays, band edges) are filled, column by column, by linear interpolation between the
+    MEAN PROFILES of the well-mappable valid rows within `flank` rows on each side of the run (one side
+    only at a chromosome end); then the same for the columns. A masked row x masked column pixel
+    (centromere x centromere) thus takes the mean of the flank x flank pixels.
+    Why flank means and not the nearest row: the adaptive Gaussian widens near the bands (few data) and
+    the rows next to a band are flat (~1); the pericentromeric flanks are enriched with each other a
+    few Mb away (chr1 110-120 x chr9 33-38 Mb: 1.9; chr1 x chr2 flanks 2.3; arms ~1), while the density
+    was 1 in the bands of ~20 Mb (2026-12-01). flank = 100 rows = 5 Mb at the 50 kb density bins.
+    Runs separated by fewer than `gap` anchor rows (40 = 2 Mb) are merged into one band when one of
+    them (merged so far) has >= `big` rows (1 Mb): the small mappable islands inside a pericentromere
+    are flat too (chr9 38.8-80.6 Mb), while a series of small runs (segmental duplications, chr2
+    106-114 Mb) is not merged over the mappable rows between them.
+    Without any anchor row (column): unchanged."""
     out = z.copy()
-    if bad_r.any() and (~bad_r).any():
-        miss, left, right, wl = _interp_weights(bad_r)
-        out[miss, :] = wl[:, None] * out[left, :] + (1 - wl)[:, None] * out[right, :]
-    if bad_c.any() and (~bad_c).any():
-        miss, left, right, wl = _interp_weights(bad_c)
-        out[:, miss] = wl[None, :] * out[:, left] + (1 - wl)[None, :] * out[:, right]
+    for axis, bad, w in ((0, bad_r, w_r), (1, bad_c, w_c)):
+        fill = np.asarray(bad, bool).copy() if w is None else (np.asarray(bad, bool) | (np.asarray(w) < min_weight))
+        if not fill.any() or fill.all():
+            continue
+        a = out if axis == 0 else out.T                       # a view: rows of `a` = lines filled
+        d = np.diff(np.r_[0, fill.astype(np.int8), 0])
+        starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+        cur_s, cur_e = (starts[0], ends[0]) if len(starts) else (0, 0)
+        for s1, e1 in zip(starts[1:], ends[1:]):            # merge runs separated by < gap lines
+            if s1 - cur_e < gap and (cur_e - cur_s >= big or e1 - s1 >= big):
+                fill[cur_e:s1] = True
+                cur_e = e1
+            else:
+                cur_s, cur_e = s1, e1
+        anchor = ~fill
+        d = np.diff(np.r_[0, fill.astype(np.int8), 0])
+        for s0, e0 in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+            lo = np.flatnonzero(anchor[max(0, s0 - flank):s0]) + max(0, s0 - flank)
+            hi = np.flatnonzero(anchor[e0:e0 + flank]) + e0
+            if not len(lo) and not len(hi):                 # no anchor within the flanks: nearest ones
+                ok = np.flatnonzero(anchor)
+                lo, hi = ok[ok < s0][-1:], ok[ok >= e0][:1]
+            left = a[lo].mean(axis=0) if len(lo) else None
+            right = a[hi].mean(axis=0) if len(hi) else None
+            if left is None:
+                left = right
+            if right is None:
+                right = left
+            t = (np.arange(s0, e0) - s0 + 1) / (e0 - s0 + 1)
+            a[s0:e0] = (1 - t)[:, None] * left[None, :] + t[:, None] * right[None, :]
     return out
 
 
@@ -576,7 +607,7 @@ def block_density(mat, intra, patch_small=15, patch_large=45, max_val=10, method
     # trans: masked rows / columns interpolated between the valid ones (trans_masked="lines",
     # default since 2026-12-01; "smooth": the values of the adaptive Gaussian, 1 in wide bands)
     if not intra and masked != "neutral" and trans_masked == "lines":
-        smooth = fill_masked_lines(smooth, bad_r, bad_c)
+        smooth = fill_masked_lines(smooth, bad_r, bad_c, w_row, w_col)
     elif trans_masked not in ("lines", "smooth"):
         raise ValueError(f"Unknown trans masked-bin fill: {trans_masked}")
     # diag="one": the diagonal (pairs inside one density bin) forced to 1, P(s) alone deciding
@@ -661,11 +692,12 @@ def reproducible_n_min(halves, chrom_sizes, bin_size, bad_bins=None, weights=Non
             if bad_bins is not None:
                 x[bad_bins[sl[i]], :] = np.nan
                 x[:, bad_bins[sl[j]]] = np.nan
+            # trans_masked="smooth": the n_min choice compares smoothings, not the fill of the masked bins
             smooth = block_density(x, intra, method="unbiased", smoothing="fixed",
-                                   patch_large=windows[-1], w_row=wr, w_col=wc)
+                                   patch_large=windows[-1], w_row=wr, w_col=wc, trans_masked="smooth")
             for nm in grid:
                 d = block_density(x, intra, method="unbiased", smoothing=smoothing,
-                                  windows=windows, n_min=nm / 2, w_row=wr, w_col=wc)
+                                  windows=windows, n_min=nm / 2, w_row=wr, w_col=wc, trans_masked="smooth")
                 with np.errstate(divide="ignore", invalid="ignore"):
                     f = np.log2(d) - np.log2(smooth)
                 if keep is not None:

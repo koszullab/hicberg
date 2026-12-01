@@ -1908,3 +1908,9 @@ repeat an earlier sequence). `Laws.coarse` cached per `near`. (2) Low-complexity
 (`density_v2.fill_masked_lines`, default `trans_masked="lines"`): masked rows / columns interpolated between the valid
 ones instead of the adaptive Gaussian's 1 in wide bands (`human/density_trans_fill_check`: small effect on the run v3
 laws, the flanks are only mildly enriched).
+**Trans fill revised (same evening, user: "still white lines").** Anchoring on the nearest valid row left bands ~1: rows
+at the band edges and mappable islands inside pericentromeres are flat (the adaptive Gaussian widens there). Now
+(`fill_masked_lines`): lines to fill = masked or mappable weight < 0.5; runs < 2 Mb apart merged when one is >= 1 Mb;
+linear fill between the MEAN profiles of the well-mappable lines over 5 Mb on each side; rows then columns;
+`reproducible_n_min` keeps the Gaussian fill. Mean density in the masked rows 1.0 -> 1.1-1.3; centromere x
+centromere blocks (chr1 x chr9, chr1 x chr16, chr13 x chr14 p-arms), `human/density_trans_fill_check/*_v5.png`.
