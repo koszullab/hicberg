@@ -63,7 +63,7 @@ def splitmix64(x):
         return x ^ (x >> np.uint64(31))
 
 
-def kmer_hashes(codes, k):
+def kmer_hashes_np(codes, k):
     """
     Hash of the canonical k-mer starting at each position of `codes` (0-3, 4 = N).
     Returns uint64 array of length len(codes) - k + 1; k-mers with an N get INVALID.
@@ -288,7 +288,7 @@ def write_genome_codes(genome, path):
     return layout
 
 
-def _kmer_codes(codes, k):
+def _kmer_codes_np(codes, k):
     """Forward 2-bit value of each k-mer of a code array (no hashing, N -> -1)."""
     n = len(codes) - k + 1
     if n <= 0:
@@ -302,6 +302,21 @@ def _kmer_codes(codes, k):
     if bad.any():
         v[np.convolve(bad.astype(np.int32), np.ones(k, np.int32), "valid") > 0] = -1
     return v
+
+
+# numba versions when available (kernels_v2, same results; 2026-12-01: x46 / x124 on 150 bp reads)
+try:
+    import kernels_v2 as _kv
+except ImportError:                                     # pragma: no cover
+    _kv = None
+if _kv is not None and _kv.HAVE_NUMBA:
+    def kmer_hashes(codes, k):
+        return _kv.kmer_hashes(np.ascontiguousarray(codes, dtype=np.uint8), k)
+
+    def _kmer_codes(codes, k):
+        return _kv.kmer_codes(np.ascontiguousarray(codes, dtype=np.uint8), k)
+else:                                                   # pragma: no cover
+    kmer_hashes, _kmer_codes = kmer_hashes_np, _kmer_codes_np
 
 
 _INV = np.full(256, ord("N"), np.uint8)              # codes 0-3 -> ACGT, 4 -> N
@@ -384,7 +399,6 @@ class RepeatIndex:
         a = max(0, bin_start - L)
         b = min(n, bin_start + self.bin_size + L)
         ref_codes = np.asarray(self.genome[off + a: off + b])
-        ref = _kmer_codes(ref_codes, self.anchor_k)
         r = LUT[np.frombuffer(seq, np.uint8)]
         rc = np.where(r < 4, 3 - r, 4)[::-1]
         if anchor is not None and len(anchor) == L:
@@ -397,6 +411,16 @@ class RepeatIndex:
         else:
             q = np.minimum(np.frombuffer(quals, np.uint8).astype(np.int64) - 33, 40)
             pen = 2 + (4 * q) // 40
+        if _kv is not None and _kv.HAVE_NUMBA and not getattr(self, "no_numba", False):
+            # numba core (kernels_v2.score_bin_core): same score and tied placements in the same order
+            u8 = np.ascontiguousarray
+            best, pos, rev = _kv.score_bin_core(u8(ref_codes, np.uint8), a, u8(r, np.uint8), u8(rc, np.uint8),
+                                                u8(vote_seqs[0][1], np.uint8), u8(vote_seqs[1][1], np.uint8),
+                                                u8(pen, np.int64), self.anchor_k, float(min_votes))
+            if best == np.iinfo(np.int64).min:
+                return None, []
+            return int(best), [(int(x), bool(y)) for x, y in zip(pos, rev)]
+        ref = _kmer_codes(ref_codes, self.anchor_k)
         order = np.argsort(ref, kind="stable")
         sref = ref[order]
         cand = []                                       # (votes, diagonal, is_rev)

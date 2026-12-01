@@ -211,6 +211,11 @@ def main():
                    help="Index-only mode: a read without any index candidate whose first alignment has "
                         "NM >= this value is not placed (its pair is unplaced): degraded satellite reads "
                         "that piled up at a few loci. Default: off (under test, 2026-11-25)")
+    p.add_argument("--max_base_fraction", type=float, default=0.8,
+                   help="Index-only mode: a group2 pair with a read made at >= this fraction of one base "
+                        "(poly-G / poly-C reads of the two-colour Illumina chemistry) is not re-attributed "
+                        "(they piled up on the longest G / C homopolymers, chr7:86.5 Mb in the human run v3). "
+                        "Default 0.8; -1 = off")
     p.add_argument("--requalify_nm", type=int, default=4,
                    help="Index-only mode: a group2 read unique by MAPQ whose first alignment has NM >= this "
                         "value is re-examined as ambiguous (its copies from the index compete with its first "
@@ -455,7 +460,8 @@ def main():
                        index_only=args.candidates == "index" and not omics,
                        max_combinations=args.max_combinations,
                        exclude_chroms=excluded, max_fallback_nm=args.max_fallback_nm,
-                       requalify_nm=None if args.requalify_nm < 0 else args.requalify_nm)
+                       requalify_nm=None if args.requalify_nm < 0 else args.requalify_nm,
+                       max_base_fraction=None if args.max_base_fraction < 0 else args.max_base_fraction)
 
     # --- omics: signal tracks instead of the matrices ---
     if omics and run_stage("matrices", args):

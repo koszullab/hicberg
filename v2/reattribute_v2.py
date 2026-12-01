@@ -344,8 +344,9 @@ class Laws:
         uniform on the chromosome, orientations averaged) × mean intra density. Only the
         efficiency of the draw depends on it (the exact weights correct the proposal).
         """
-        if getattr(self, "_coarse_near", None) == near:
-            return self._coarse
+        cache = self.__dict__.setdefault("_coarse_cache", {})
+        if near in cache:       # near and near_index alternate between pairs: one cache entry each (a single
+            return cache[near]  # entry was recomputed at every switch, ~13 % of the re-attribution time)
         n = len(self.names)
         g = np.ones((n, n)) if self.mode == "random" else self.trans.astype(np.float64).copy()
         if self.mode != "random":
@@ -365,8 +366,8 @@ class Laws:
                     g[a, b] *= v
                     if a != b:
                         g[b, a] *= v
-        self._coarse_near, self._coarse = near, np.where(np.isfinite(g) & (g > 0), g, 0.0)
-        return self._coarse
+        cache[near] = np.where(np.isfinite(g) & (g > 0), g, 0.0)
+        return cache[near]
 
     def propensity(self, c1, p1, r1, c2, p2, r2):
         if self.mode == "random":
@@ -540,8 +541,21 @@ def index_candidates(repeat_index, seq):
     2, weight, bin start)] (weight = copies of the read sequence in the bin), or [].
     """
     chroms, starts, w = repeat_index.candidates(seq)
-    half = repeat_index.bin_size // 2
-    return [(c, b + half, 2, x, b) for c, b, x in zip(chroms, starts.tolist(), w.tolist())]
+    size = repeat_index.bin_size
+    # centre of the bin clipped to the chromosome: the last bin of a chromosome is shorter (a read
+    # left at the centre of the last bin of chr12 was past its end and stopped hicstuff, 2026-12-01)
+    return [(c, (b + min(b + size, repeat_index.layout[c][1])) // 2, 2, x, b)
+            for c, b, x in zip(chroms, starts.tolist(), w.tolist())]
+
+
+def _bin_fallback_position(repeat_index, chrom, bin_start):
+    """Position of a read left in its drawn index bin (no exact placement found): the centre of the
+    bin, clipped to the chromosome (the last bin of a chromosome is shorter: a read left at the centre of
+    the last bin of chr12 was past its end and stopped hicstuff, 2026-12-01)."""
+    B = repeat_index.bin_size
+    lay = getattr(repeat_index, "layout", None)
+    end = bin_start + B if not lay or chrom not in lay else min(bin_start + B, lay[chrom][1])
+    return (bin_start + end) // 2
 
 
 def _draw_pairs(pairs, laws, out_fh, rng, stats, repeat_index=None, batch_combinations=2_000_000,
@@ -565,13 +579,17 @@ def _draw_pairs(pairs, laws, out_fh, rng, stats, repeat_index=None, batch_combin
 
     def choices(cand, seq, quals):
         """Exact placements [(pos, rev)] of a chosen candidate (several ties for an index bin)."""
-        chrom, pos, rev, _, b = cand
+        chrom, pos, rev, _, b = cand[:5]
         if b < 0:
             return [(pos, bool(rev))]
-        ch = repeat_index.place_choices(seq, chrom, b, quals)
+        anchor = cand[5] if len(cand) > 5 else None     # reference at the first alignment (reads without
+        if anchor is not None:                           # repeated minimizer): k-mers of the reference vote
+            ch = repeat_index.score_bin(seq, chrom, b, quals, anchor=anchor)[1]
+        else:
+            ch = repeat_index.place_choices(seq, chrom, b, quals)
         if not ch:
             stats["index_unplaced"] += 1
-            return [(pos, False)]
+            return [(_bin_fallback_position(repeat_index, chrom, b), False)]
         return ch
 
     def pick(c_fixed, fixed, chrom, ch):
@@ -656,11 +674,24 @@ def _draw_pairs(pairs, laws, out_fh, rng, stats, repeat_index=None, batch_combin
     return stats
 
 
+def low_complexity(seq, max_base_fraction=0.8):
+    """True if one base makes >= max_base_fraction of the read (A, C, G or T; Ns not counted in the
+    length): poly-G / poly-C reads of the two-colour Illumina chemistry (no signal read as G), mostly
+    R2, and homopolymer-rich reads. The standard pipeline drops them (MAPQ ~0); re-attributed, they
+    piled up on the longest perfect G / C homopolymers of the genome (chr7:86,500,106 G48: 69,907
+    read ends in the human run v3, 2026-12-01). Human R2: 0.07 % of the group2 reads at 0.8."""
+    s = seq if isinstance(seq, (bytes, bytearray)) else seq.encode()
+    n = len(s) - s.count(b"N")
+    if n <= 0:
+        return True
+    return max(s.count(b"A"), s.count(b"C"), s.count(b"G"), s.count(b"T")) >= max_base_fraction * n
+
+
 def _new_stats():
     return dict(pairs=0, placed=0, unplaced=0, combinations=0, cand1=0, cand2=0, intra=0,
                 sampled=0, evaluated=0, index_reads=0, index_bins=0, index_unplaced=0,
                 index_scored=0, index_fallback=0, unplaceable_fallback=0, unplaceable_unique=0,
-                index_ref_lookup=0, unique_requalified=0)
+                index_ref_lookup=0, unique_requalified=0, low_complexity=0)
 
 
 def reattribute_stream(lines1, lines2, laws, out_fh, rng, as_delta=30, error_rate=0.01,
@@ -805,7 +836,16 @@ def index_read_candidates(repeat_index, codes, seq, qual, hit, as_delta, lam, ma
     B = repeat_index.bin_size
     if len(chroms) + 1 > max_scored:
         stats["index_bins"] += len(chroms)
-        return [(c, b + B // 2, 2, x, b) for c, b, x in zip(chroms, starts.tolist(), w.tolist())
+        # bin centre clipped to the chromosome (the last bin is shorter: a read left at the centre of the
+        # last bin of chr12 was past its end and stopped hicstuff, 2026-12-01); the anchor (reference at
+        # the first alignment, for a read whose own sequence has no repeated minimizer) travels with the
+        # bin candidate to the exact placement after the draw (without it, score_bin found no anchor and
+        # 499,042 reads of the human run v3 were left at their bin centre)
+        # (the centre is clipped to the chromosome only if the read stays there: _bin_fallback_position)
+        if anchor is None:
+            return [(c, b + B // 2, 2, x, b) for c, b, x in zip(chroms, starts.tolist(), w.tolist())
+                    if c in codes], True
+        return [(c, b + B // 2, 2, x, b, anchor) for c, b, x in zip(chroms, starts.tolist(), w.tolist())
                 if c in codes], True
     stats["index_scored"] += 1
     bins = set(zip(chroms, starts.tolist())) | {(chrom, (pos - 1) // B * B)}
@@ -833,7 +873,7 @@ def reattribute_index_stream(fastq1, fastq2, hits, laws, out_fh, rng, repeat_ind
                              error_rate=0.01, max_scored=50, min_fraction=0.3,
                              batch_combinations=2_000_000, max_combinations=0, near=100_000,
                              n_samples=256, index_limit=200_000, near_index=20_000,
-                             max_fallback_nm=None, requalify_nm=None):
+                             max_fallback_nm=None, requalify_nm=None, max_base_fraction=0.8):
     """
     Index-only re-attribution (no second bowtie2 alignment): the candidates of each group2
     read come from the first alignment and the repeat index (repeat_index_v2.RepeatIndex):
@@ -869,6 +909,11 @@ def reattribute_index_stream(fastq1, fastq2, hits, laws, out_fh, rng, repeat_ind
                 raise ValueError(f"R1 / R2 / hits out of sync: {n1} {n2} {nh}")
             stats["pairs"] += 1
             if not ({h1[0], h2[0]} <= set(laws.code) | laws.excluded):     # unknown chromosome
+                stats["unplaced"] += 1
+                continue
+            if max_base_fraction is not None and (low_complexity(s1, max_base_fraction)
+                                                  or low_complexity(s2, max_base_fraction)):
+                stats["low_complexity"] += 1                # poly-G / poly-C: not placed
                 stats["unplaced"] += 1
                 continue
             (c1, x1), (c2, x2) = candidates(s1, u1, h1), candidates(s2, u2, h2)
@@ -944,7 +989,8 @@ def _reattribute_chunk(job):
                                              near=job.get("near", 100_000),
                                              n_samples=job.get("n_samples", 256),
                                              max_fallback_nm=job.get("max_fallback_nm"),
-                                             requalify_nm=job.get("requalify_nm"))
+                                             requalify_nm=job.get("requalify_nm"),
+                                             max_base_fraction=job.get("max_base_fraction", 0.8))
         stats["seconds"] = time.time() - t0
         return stats
     repeat_index = saturation = None
@@ -986,7 +1032,7 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
                 max_alignments="100", as_delta=30, n_workers=1, threads=1, circular=None,
                 bin_size=2000, seed=0, sam_pairs=None, error_rate=0.01, max_combinations=0,
                 near=100_000, n_samples=256, repeat_index=None, index_only=False,
-                exclude_chroms=(), max_fallback_nm=None, requalify_nm=None):
+                exclude_chroms=(), max_fallback_nm=None, requalify_nm=None, max_base_fraction=0.8):
     """
     Re-attribute all the group2 chunks of classifier_dir (in parallel, one
     process per chunk) and write output_dir/predicted.pairs.
@@ -1009,7 +1055,7 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
                 error_rate=error_rate, max_combinations=max_combinations, near=near,
                 n_samples=n_samples, repeat_index=str(repeat_index) if repeat_index else None,
                 index_only=index_only, exclude=list(exclude_chroms), max_fallback_nm=max_fallback_nm,
-                requalify_nm=requalify_nm)
+                requalify_nm=requalify_nm, max_base_fraction=max_base_fraction)
     jobs = []
     if sam_pairs:
         for i, (s1, s2) in enumerate(sam_pairs):
@@ -1085,6 +1131,8 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
                      f"through the reference at their first alignment)"
                      + (f"; unique reads with NM >= {requalify_nm} re-examined as ambiguous: "
                         f"{total.get('unique_requalified', 0)}" if requalify_nm is not None else "")
+                     + (f"; low-complexity pairs (one base >= {max_base_fraction:.0%} of a read, poly-G / "
+                        f"poly-C) not placed: {total.get('low_complexity', 0)}" if max_base_fraction is not None else "")
                      + (f"; not placeable (no index candidate, NM >= {max_fallback_nm}): "
                         f"{total['unplaceable_fallback']} ambiguous, {total['unplaceable_unique']} unique reads"
                         if max_fallback_nm is not None else ""))

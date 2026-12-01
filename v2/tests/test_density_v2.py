@@ -342,3 +342,24 @@ def test_fill_masked_by_diagonal_follows_the_distance():
     np.testing.assert_allclose(out[keep], z[keep])
     np.testing.assert_allclose(out[~keep], z[~keep], rtol=0.05)   # fully masked diagonal (d = 10):
     np.testing.assert_allclose(out, out.T)                         # mean of its neighbours
+
+
+def test_fill_masked_lines_trans_band():
+    """Trans block with a wide masked band of rows and of columns (centromeres): rows, columns and
+    the band x band corner interpolated linearly from the flanks (the adaptive Gaussian left 1
+    inside wide bands, 2026-12-01)."""
+    import density_v2 as dv
+    z = np.ones((10, 8))
+    z[2, :] = 3.0                          # row just above the masked band (rows 3-6)
+    z[7, :] = 5.0                          # row just below
+    bad_r = np.zeros(10, bool); bad_r[3:7] = True
+    bad_c = np.zeros(8, bool); bad_c[4:6] = True
+    z[bad_r, :] = 1.0; z[:, bad_c] = 1.0   # what the smoothing leaves inside the bands
+    z[2, bad_c] = 3.0; z[7, bad_c] = 5.0
+    out = dv.fill_masked_lines(z, bad_r, bad_c)
+    assert np.allclose(out[3:7, 0], [3.4, 3.8, 4.2, 4.6])          # linear between rows 2 and 7
+    assert np.allclose(out[3:7, 4], out[3:7, 3]) and np.allclose(out[3:7, 5], out[3:7, 6])
+    assert np.allclose(out[~bad_r][:, ~bad_c], z[~bad_r][:, ~bad_c])  # valid pixels unchanged
+    edge = np.zeros(10, bool); edge[:2] = True                      # band at the chromosome end
+    out2 = dv.fill_masked_lines(np.arange(80, dtype=float).reshape(10, 8), edge, np.zeros(8, bool))
+    assert np.allclose(out2[0], out2[2]) and np.allclose(out2[1], out2[2])   # constant beyond the last valid row

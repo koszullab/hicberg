@@ -345,3 +345,59 @@ def test_degraded_unique_read_requalified(tmp_path):
     assert st["unique_requalified"] == 1 and {p // 1000 for _, p, *_ in c} >= {5, 20}
     ok = ("chrA", 5101, False, 300, True, 1)                    # NM 1: unique as before
     assert len(ra.index_read_candidates(idx, {"chrA": 0}, read, b"I" * 150, ok, 30, 1.0, stats=st, requalify_nm=4)[0]) == 1
+
+
+def test_index_candidates_bin_centre_clipped_to_chromosome_end():
+    """The centre of the last (shorter) bin of a chromosome stays inside the chromosome
+    (a read left at the centre of the last bin of chr12 stopped hicstuff, 2026-12-01)."""
+    import numpy as np
+    import reattribute_v2 as ra
+
+    class FakeIndex:
+        bin_size = 1000
+        layout = {"chrA": (0, 2300)}
+
+        def candidates(self, seq):
+            return ["chrA", "chrA", "chrA"], np.array([0, 1000, 2000]), np.array([1.0, 2.0, 1.0])
+
+    c = ra.index_candidates(FakeIndex(), "ACGT")
+    assert [x[1] for x in c] == [500, 1500, 2150]
+    assert all(x[1] < 2300 for x in c)
+
+
+def test_bin_candidates_keep_the_reference_anchor_and_stay_in_the_chromosome(tmp_path):
+    """A read without repeated minimizer whose copies (found through the reference) are kept as bins
+    (> max_scored): the anchor travels with the bin candidates so the exact placement after the draw
+    finds the copy (it was lost: reads left at the bin centre), and the centre of the last, shorter bin
+    of a chromosome stays inside it (2026-12-01)."""
+    import repeat_index_v2 as rix
+    rng = np.random.default_rng(2)
+    g = rng.choice(list("ACGT"), 30500)
+    g[30000:30450] = g[5000:5450]                             # second copy in the last bin (30000-30500)
+    genome = tmp_path / "g.fa"
+    genome.write_text(">chrA\n" + "".join(g) + "\n")
+    rix.build_repeat_index(genome, tmp_path / "rix", log=lambda m: None)
+    idx = rix.RepeatIndex(tmp_path / "rix")
+    read = list(g[5100:5140])
+    read[20] = {"A": "C", "C": "G", "G": "T", "T": "A"}[read[20]]
+    read = "".join(read).encode()
+    st = ra._new_stats()
+    c, bins = ra.index_read_candidates(idx, {"chrA": 0}, read, b"I" * 40, ("chrA", 5101, False, 70, False),
+                                       30, 1.0, max_scored=1, stats=st)
+    assert bins and st["index_ref_lookup"] == 1
+    assert all(len(x) == 6 and x[5] for x in c)               # anchor carried by every bin candidate
+    last = [x for x in c if x[4] == 30000]
+    assert last and ra._bin_fallback_position(idx, "chrA", 30000) == 30250   # inside the chromosome
+    assert idx.score_bin(read, "chrA", 30000)[1] == []         # the read alone: no anchor
+    assert idx.score_bin(read, "chrA", 30000, anchor=last[0][5])[1] == [(30101, False)]
+
+
+def test_low_complexity_reads():
+    """Poly-G / poly-C (two-colour chemistry) and homopolymer reads are flagged; satellites are not."""
+    assert ra.low_complexity(b"C" * 48)
+    assert ra.low_complexity(b"CAAAGACCCCCACCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCTCACACCCCCCCCC")
+    assert ra.low_complexity("GGGGGGGGGGGGTGGGGGGGGTAGGGGGGGGGGGGGGGGGGGGGGGGCGC")
+    assert not ra.low_complexity(b"GGAATGGAATGGAATCGAATGGAATGGAATGGAAT" * 4)        # HSat3
+    assert not ra.low_complexity(b"TTAGGG" * 25)                                    # telomere
+    assert not ra.low_complexity(b"ACGT" * 37)
+    assert ra.low_complexity(b"NNNN")

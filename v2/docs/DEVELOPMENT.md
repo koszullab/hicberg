@@ -1872,3 +1872,39 @@ coverage (scripts/pile_coverage.py; raw-read 31-mers 2.1 / 2.3): chr16 3.7 (A) /
 rectangles unchanged (compare_pilots_ref/). --requalify_nm 4 becomes the default (-1 = off). The chr14 HSat3 pile
 (4.7x for 2.3x) stays open. Known-truth test of the arrays with the code of 2026-11-25 (reference lookup):
 5.5 / 5.0 / 7.3 / 1.0 points (code of 2026-11-24: 5.5 / 5.0 / 6.7 / 1.0, sampling noise).
+Mosquito v6 (density mask fix) done 17:39; centromere-spot enrichment after re-attribution 4.5 / 3.0 / 3.7
+(v5 2.2 / 1.9 / 1.8; manuscript run 5.3 / 3.1 / 4.6). Manuscript (moustic/manuscript) now built on v6: all figures,
+tables S3-S7, extra/ (whole-genome maps, genome matrices) copied from moustic/manuscript_v6_gctx_densfix; text values
+updated (small changes vs v5: chr x chr 0.48-0.51, mito x chr 0.031-0.044, gains x4.4-5.0, prophage O/E 4.5-9.4 vs
+2.7-3.3, inside Wolbachia 0.96-2.01 vs 0.57-0.72, trans-coverage ratio 0.9); regenerate_all.sh on v6.
+
+### Full run v3 done; bin centres and lost anchors; artefacts seen on the maps (2026-12-01)
+Run v3 (`human/full_run_v3` on RSG5): re-attribution 71,984 s (18 workers), 134,311,995 pairs placed; the matrices
+stage stopped in hicstuff (`Read position is larger than last entry in restriction table`): one pair at
+CP068266.2:133,325,000 (chr12 is 133,324,548 bp), a read left at the centre of the last, 548 bp long, 2 kb bin of
+the repeat index. Position corrected in place (133,324,274) and resumed with `--start_stage matrices`: 152.7 M
+contacts after hicstuff (66.2 M unique). Piles vs raw-read 31-mers: chr16 2.7 (2.07; v1 4.8), chr14 5.1 (2.29; v1
+10.2). 50 kb block ratio in the arrays 1.00 (v1 1.13-1.39, `human/compare_full_v3`).
+**Cause** (traced on that read, a telomeric read full of errors): reads without repeated minimizer whose copies
+come from the reference lookup and are kept as bins (> max_scored): the anchor (reference at the first alignment)
+was not passed to the exact placement after the draw, so `score_bin` found no exact 21-mer of the read and the
+read stayed at the bin centre (499,042 reads, ~0.4 %; without anchor (None, []), with it score 76 at
+133,324,079 / 133,324,465). Fix: bin candidates carry the anchor as a 6th field (`index_read_candidates`,
+`_draw_pairs.choices`); bin centres clipped to the chromosome (also in `index_candidates`); test
+`test_bin_candidates_keep_the_reference_anchor_and_stay_in_the_chromosome`. Effect on run v3 < 1 kb (not re-run).
+**Poly-G / poly-C reads** (two-colour chemistry, mostly R2; MAPQ ~0 in the standard pipeline) are re-attributed to
+the longest perfect G / C homopolymers: chr7:86,500,106 (G48, 69,907 read ends, 5 kb bin 16.5x the median),
+chr7:99.16, chr5:61.65, chrX:67.85 Mb (`human/low_complexity_loci`). To do: low-complexity filter before the
+re-attribution. Satellite rectangles (chr9 HSat3 x chr15 HSat3; chr13 HSat1A #1 x #2: reads restricted by
+sequence to one family each, cis preferred by P(s) 66x over the mean trans, acrocentric p-arm trans only 3.5-6x;
+`human/hsat1a_chr13_figure`). Deferred items: `data_for_v2/A_FAIRE_PLUS_TARD.txt`.
+**Same day, before the next human run.** (1) numba kernels (`kernels_v2.py`: `kmer_codes`, `kmer_hashes`,
+`score_bin_core`; identical results, `tests/test_kernels_v2.py`, byte-identical output of the bench): bench of 30,000
+pairs of pilot E (`human/bench_rescue_speed`, PYTHONHASHSEED=0, CPU time): committed code 350 s; anchor fix + numba
+k-mers 202 s (465 s without numba); + numba score_bin 157 s. Memoisation by sequence dropped (1.5 % of the group2 reads
+repeat an earlier sequence). `Laws.coarse` cached per `near`. (2) Low-complexity filter (`low_complexity`,
+`--max_base_fraction 0.8`, -1 off): group2 pairs with a read made at >= 80 % of one base are not re-attributed
+(0.07 % of the human R2 reads; 56 of 30,000 bench pairs). (3) Trans density of the masked bins
+(`density_v2.fill_masked_lines`, default `trans_masked="lines"`): masked rows / columns interpolated between the valid
+ones instead of the adaptive Gaussian's 1 in wide bands (`human/density_trans_fill_check`: small effect on the run v3
+laws, the flanks are only mildly enriched).

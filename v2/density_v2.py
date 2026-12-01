@@ -471,9 +471,41 @@ def fill_masked_by_diagonal(z, bad):
     return out
 
 
+def _interp_weights(bad):
+    """For the masked positions of a 1-D mask: nearest valid index on each side and the weight of
+    the left one (linear interpolation; constant beyond the first / last valid index)."""
+    ok = np.flatnonzero(~bad)
+    miss = np.flatnonzero(bad)
+    k = np.searchsorted(ok, miss)
+    left = ok[np.clip(k - 1, 0, len(ok) - 1)]
+    right = ok[np.clip(k, 0, len(ok) - 1)]
+    span = right - left
+    w_left = np.where(span > 0, (right - miss) / np.where(span > 0, span, 1), 1.0)
+    w_left = np.where(miss < ok[0], 0.0, np.where(miss > ok[-1], 1.0, w_left))
+    return miss, left, right, w_left
+
+
+def fill_masked_lines(z, bad_r, bad_c):
+    """Trans block z: masked rows filled by linear interpolation, column by column, between the
+    nearest valid rows above and below (constant beyond the first / last one), then masked columns
+    the same way between the nearest valid columns; a masked row x masked column pixel (e.g.
+    centromere x centromere) thus takes the values of the flanking rows and columns. The adaptive
+    Gaussian does not carry the flanks into bands of ~20 Mb (human centromeres): their density was 1
+    in the middle of the band, so the centromere-centromere enrichment seen at the edges was lost
+    (2026-12-01). Without any valid row (column): unchanged."""
+    out = z.copy()
+    if bad_r.any() and (~bad_r).any():
+        miss, left, right, wl = _interp_weights(bad_r)
+        out[miss, :] = wl[:, None] * out[left, :] + (1 - wl)[:, None] * out[right, :]
+    if bad_c.any() and (~bad_c).any():
+        miss, left, right, wl = _interp_weights(bad_c)
+        out[:, miss] = wl[None, :] * out[:, left] + (1 - wl)[None, :] * out[:, right]
+    return out
+
+
 def block_density(mat, intra, patch_small=15, patch_large=45, max_val=10, method="v1",
                   smoothing="fixed", windows=DENSITY_WINDOWS, n_min=200,
-                  w_row=None, w_col=None, masked="interpolate", diag="one"):
+                  w_row=None, w_col=None, masked="interpolate", diag="one", trans_masked="lines"):
     """
     Density map of one chromosome pair (mat: counts with NaN on bad bins).
     method "v1": previous version (expected from the positive values only,
@@ -541,6 +573,12 @@ def block_density(mat, intra, patch_small=15, patch_large=45, max_val=10, method
         smooth = fill_masked_by_diagonal(smooth, bad_r)
     elif masked not in ("interpolate", "diagonal"):
         raise ValueError(f"Unknown masked-bin fill: {masked}")
+    # trans: masked rows / columns interpolated between the valid ones (trans_masked="lines",
+    # default since 2026-12-01; "smooth": the values of the adaptive Gaussian, 1 in wide bands)
+    if not intra and masked != "neutral" and trans_masked == "lines":
+        smooth = fill_masked_lines(smooth, bad_r, bad_c)
+    elif trans_masked not in ("lines", "smooth"):
+        raise ValueError(f"Unknown trans masked-bin fill: {trans_masked}")
     # diag="one": the diagonal (pairs inside one density bin) forced to 1, P(s) alone deciding
     # there (2 kb bins: the uncuts / self-ligations); "informative": kept (density computed
     # without the short cis pairs, contact_matrix(min_cis_distance): with 50-200 kb bins the
