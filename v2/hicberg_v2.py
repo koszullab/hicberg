@@ -123,6 +123,44 @@ def resolve_chroms(genome, spec):
     return out
 
 
+def stage_fast(fast_dir, stats_dir, repeat_prefix, log=print, margin_gb=20):
+    """Copy the laws (statistics/, without plots/) and the repeat index into a fast local folder (system SSD) for the
+    re-attribution: the workers read them in random order (memory-mapped density, genome codes); on the human run
+    the workers waited for an old USB disk ~35 % of the time vs ~10 % on the SSD (bench of 18 workers, 2026-12-02).
+    Returns (stats_dir, repeat_prefix, staged folder or None); the originals are returned unchanged when the folder
+    lacks space (needed size + margin_gb)."""
+    stats_dir = Path(stats_dir)
+    files = [f for f in stats_dir.rglob("*") if f.is_file() and "plots" not in f.relative_to(stats_dir).parts]
+    rix = []
+    if repeat_prefix:
+        rp = Path(str(repeat_prefix))
+        rix = [Path(str(rp) + suf) for suf in (".genome.u8", ".genome.u8.tsv")] + \
+              [f for f in Path(str(rp) + ".idx").rglob("*") if f.is_file()]
+    need = sum(f.stat().st_size for f in files + rix) / 1e9
+    fast = Path(fast_dir)
+    fast.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(fast).free / 1e9
+    if free < need + margin_gb:
+        log(f"  --fast_dir {fast}: {free:.0f} GB free < {need:.0f} GB + {margin_gb} GB margin: laws and index read in place")
+        return stats_dir, repeat_prefix, None
+    stage = fast / f"hicberg_stage_{int(time.time())}"
+    for f in files:
+        dst = stage / "statistics" / f.relative_to(stats_dir)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, dst)
+    new_prefix = repeat_prefix
+    if repeat_prefix:
+        rp = Path(str(repeat_prefix))
+        new_prefix = str(stage / "repeat_index" / rp.name)
+        for f in rix:
+            rel = f.name if f.parent == rp.parent else Path(rp.name + ".idx") / f.relative_to(Path(str(rp) + ".idx"))
+            dst = stage / "repeat_index" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dst)
+    log(f"  laws and repeat index copied to {stage} ({need:.1f} GB) for the re-attribution")
+    return stage / "statistics", new_prefix, stage
+
+
 def main():
     p = argparse.ArgumentParser(description="HiCberg v2: rescue multi-mapping reads in Hi-C / Micro-C data.",
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
@@ -216,6 +254,10 @@ def main():
                         "(poly-G / poly-C reads of the two-colour Illumina chemistry) is not re-attributed "
                         "(they piled up on the longest G / C homopolymers, chr7:86.5 Mb in the human run v3). "
                         "Default 0.8; -1 = off")
+    p.add_argument("--fast_dir", default=None,
+                   help="Fast local folder (e.g. on the system SSD) where the laws and the repeat index are copied "
+                        "for the re-attribution, then removed: the workers read them in random order (human run: "
+                        "x1.36 throughput vs an old USB disk). Default: read in place")
     p.add_argument("--requalify_nm", type=int, default=4,
                    help="Index-only mode: a group2 read unique by MAPQ whose first alignment has NM >= this "
                         "value is re-examined as ambiguous (its copies from the index compete with its first "
@@ -452,16 +494,23 @@ def main():
     if run_stage("rescue", args):
         import reattribute_v2 as ra
         log("Re-attribution of the ambiguous pairs ...")
-        ra.reattribute(dirs["classifier"], dirs["statistics"], dirs["rescue"], index, args.mode,
-                       args.max_alignments, args.as_delta, n_workers=n_chunks,
-                       threads=max(1, args.cpus // n_chunks), bin_size=args.bin_size,
-                       seed=args.seed, error_rate=args.error_rate,
-                       repeat_index=None if omics else repeat_index_prefix(),
-                       index_only=args.candidates == "index" and not omics,
-                       max_combinations=args.max_combinations,
-                       exclude_chroms=excluded, max_fallback_nm=args.max_fallback_nm,
-                       requalify_nm=None if args.requalify_nm < 0 else args.requalify_nm,
-                       max_base_fraction=None if args.max_base_fraction < 0 else args.max_base_fraction)
+        stats_r, rix_r, staged = dirs["statistics"], None if omics else repeat_index_prefix(), None
+        if args.fast_dir:
+            stats_r, rix_r, staged = stage_fast(args.fast_dir, dirs["statistics"], rix_r, log)
+        try:
+            ra.reattribute(dirs["classifier"], stats_r, dirs["rescue"], index, args.mode,
+                           args.max_alignments, args.as_delta, n_workers=n_chunks,
+                           threads=max(1, args.cpus // n_chunks), bin_size=args.bin_size,
+                           seed=args.seed, error_rate=args.error_rate,
+                           repeat_index=rix_r,
+                           index_only=args.candidates == "index" and not omics,
+                           max_combinations=args.max_combinations,
+                           exclude_chroms=excluded, max_fallback_nm=args.max_fallback_nm,
+                           requalify_nm=None if args.requalify_nm < 0 else args.requalify_nm,
+                           max_base_fraction=None if args.max_base_fraction < 0 else args.max_base_fraction)
+        finally:
+            if staged is not None:
+                shutil.rmtree(staged, ignore_errors=True)
 
     # --- omics: signal tracks instead of the matrices ---
     if omics and run_stage("matrices", args):

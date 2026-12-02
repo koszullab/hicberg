@@ -121,3 +121,18 @@ def test_auto_plot_and_density_bin_sizes():
     many = {f"s{k}": 10_000 for k in range(40)} | mosq
     assert mx.auto_plot_chroms(many) == ["c1", "c2", "w"]
     np.testing.assert_allclose(mx.rebin_mean([1, 3, 5, np.nan, 7], 2), [2, 5, 7])
+
+
+def test_stage_fast_copies_laws_and_index(tmp_path):
+    """--fast_dir: laws (without plots/) and repeat index copied to a fast folder; originals kept when no space."""
+    import hicberg_v2 as hb
+    st = tmp_path / "statistics"; (st / "plots").mkdir(parents=True)
+    (st / "density_map.npy").write_bytes(b"x" * 100); (st / "plots" / "big.pdf").write_bytes(b"y" * 100)
+    ri = tmp_path / "ri" / "chm"; (tmp_path / "ri" / "chm.idx").mkdir(parents=True)
+    (tmp_path / "ri" / "chm.genome.u8").write_bytes(b"z" * 10); (tmp_path / "ri" / "chm.genome.u8.tsv").write_text("c 0 10\n")
+    (tmp_path / "ri" / "chm.idx" / "keys.npy").write_bytes(b"k" * 10)
+    s, r, stage = hb.stage_fast(tmp_path / "fast", st, str(ri), log=lambda m: None, margin_gb=0)
+    assert (s / "density_map.npy").is_file() and not (s / "plots").exists()
+    assert (Path(r + ".genome.u8")).is_file() and (Path(r + ".idx") / "keys.npy").is_file()
+    s2, r2, stage2 = hb.stage_fast(tmp_path / "fast", st, str(ri), log=lambda m: None, margin_gb=10**9)
+    assert stage2 is None and s2 == st and r2 == str(ri)

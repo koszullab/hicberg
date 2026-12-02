@@ -1914,3 +1914,13 @@ at the band edges and mappable islands inside pericentromeres are flat (the adap
 linear fill between the MEAN profiles of the well-mappable lines over 5 Mb on each side; rows then columns;
 `reproducible_n_min` keeps the Gaussian fill. Mean density in the masked rows 1.0 -> 1.1-1.3; centromere x
 centromere blocks (chr1 x chr9, chr1 x chr16, chr13 x chr14 p-arms), `human/density_trans_fill_check/*_v5.png`.
+
+### Speed (2026-12-02): bench of 18 workers, --fast_dir, numba lookup
+Bench of real workers (`human/bench_rescue_speed/workers`, 20,000 pairs each, laws of the run v4): alone 107 s CPU,
+18 in parallel 152-157 s CPU per worker (+~45 %: 12 physical cores / 24 threads, shared memory) -> the main cause of
+x1.44 on the run instead of x2.2 on the one-worker bench; laws and index on the old USB disk RSG5: CPU / wall 0.64,
+on the system SSD 0.90 (throughput x1.36). New option `--fast_dir` (laws without plots + repeat index copied to a
+fast folder for the re-attribution, removed afterwards; `stage_fast`, test). `lookup` in numba (`minimizers_core`,
+`lookup_count` with dense per-bin counters instead of sorting all the (minimizer, bin) entries; `lookup_np` kept):
+identical output (bench md5 736faba2...), lookup 42 -> 29 s, bench 157 -> 150 s CPU. Remaining: `score_bin_core` 30 s
+(sort of the bin's k-mers at each call: a per-bin cache is the next step), hierarchical draw 33 s, candidate lists 16 s.

@@ -240,6 +240,21 @@ def load_repeat_index(path):
 
 
 def lookup(idx, seq, min_fraction=0.8):
+    """numba path (kernels_v2: kmer_hashes, minimizers_core, lookup_count, same results, x1.5) when available;
+    the numpy version below otherwise (lookup_np)."""
+    if _kv is not None and _kv.HAVE_NUMBA and not idx.get("_no_numba", False):
+        if "_cnt" not in idx:                       # dense per-bin counters, allocated once per process
+            nb = int(idx["bins"].max()) + 1 if len(idx["bins"]) else 1
+            idx["_cnt"], idx["_csum"] = np.zeros(nb, np.int64), np.zeros(nb)
+        codes = LUT[np.frombuffer(seq, np.uint8)]
+        h = _kv.kmer_hashes(np.ascontiguousarray(codes), int(idx["k"]))
+        p = _kv.minimizers_core(h, int(idx["w"]))
+        return _kv.lookup_count(idx["keys"], idx["offsets"], idx["bins"], idx["copies"], np.unique(h[p]),
+                                float(min_fraction), idx["_cnt"], idx["_csum"])
+    return lookup_np(idx, seq, min_fraction)
+
+
+def lookup_np(idx, seq, min_fraction=0.8):
     """
     Candidate bins of a read (bytes): bins sharing at least min_fraction of the best bin's
     number of read minimizers. Returns (bins, n_shared, weight) where weight = mean copies

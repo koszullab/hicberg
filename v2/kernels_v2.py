@@ -203,3 +203,117 @@ if HAVE_NUMBA:
         return best, pos_l[:n_out], rev_l[:n_out]
 else:                                                   # pragma: no cover
     score_bin_core = None
+
+
+if HAVE_NUMBA:
+    @njit(cache=True, nogil=True)
+    def minimizers_core(h, w):
+        """Sorted unique positions of the (w, k) minimizers of a hash array (leftmost smallest hash of every window
+        of w consecutive k-mers; INVALID never selected): same as repeat_index_v2.minimizers."""
+        n = len(h)
+        if n == 0:
+            return np.zeros(0, np.int64)
+        if n < w:
+            best = 0
+            for j in range(1, n):
+                if h[j] < h[best]:
+                    best = j
+            if h[best] == INVALID:
+                return np.zeros(0, np.int64)
+            out = np.empty(1, np.int64); out[0] = best
+            return out
+        out = np.empty(n - w + 1, np.int64)
+        m = 0
+        last = -1
+        for i in range(n - w + 1):
+            best = i
+            for j in range(i + 1, i + w):
+                if h[j] < h[best]:
+                    best = j
+            if best != last:                      # windows advance left to right: positions are non-decreasing
+                if h[best] != INVALID:
+                    out[m] = best; m += 1
+                last = best
+        return out[:m]
+
+    @njit(cache=True, nogil=True)
+    def lookup_core(keys, offsets, bins, copies, hu, min_fraction):
+        """Bins sharing >= min_fraction of the best bin's read minimizers (hu: sorted unique hashes of the read's
+        minimizers): (bins ascending, shared, copies / shared), as repeat_index_v2.lookup."""
+        nk = len(keys)
+        tot = 0
+        for h in hu:
+            i = np.searchsorted(keys, h)
+            if i < nk and keys[i] == h:
+                tot += offsets[i + 1] - offsets[i]
+        if tot == 0:
+            return np.zeros(0, np.uint32), np.zeros(0, np.int64), np.zeros(0)
+        b = np.empty(tot, np.int64); cp = np.empty(tot, np.float64)
+        m = 0
+        for h in hu:
+            i = np.searchsorted(keys, h)
+            if i < nk and keys[i] == h:
+                for t in range(offsets[i], offsets[i + 1]):
+                    b[m] = bins[t]; cp[m] = copies[t]; m += 1
+        order = np.argsort(b, kind="mergesort")
+        ub = np.empty(tot, np.int64); sh = np.zeros(tot, np.int64); cs = np.zeros(tot, np.float64)
+        u = -1
+        for t in order:
+            if u < 0 or b[t] != ub[u]:
+                u += 1; ub[u] = b[t]
+            sh[u] += 1; cs[u] += cp[t]
+        u += 1
+        best = sh[:u].max()
+        keep = np.zeros(u, np.bool_)
+        for j in range(u):
+            keep[j] = sh[j] >= min_fraction * best
+        nkeep = keep.sum()
+        ob = np.empty(nkeep, np.uint32); osh = np.empty(nkeep, np.int64); ow = np.empty(nkeep, np.float64)
+        q = 0
+        for j in range(u):
+            if keep[j]:
+                ob[q] = ub[j]; osh[q] = sh[j]; ow[q] = cs[j] / sh[j]; q += 1
+        return ob, osh, ow
+else:                                                   # pragma: no cover
+    minimizers_core = lookup_core = None
+
+
+if HAVE_NUMBA:
+    @njit(cache=True, nogil=True)
+    def lookup_count(keys, offsets, bins, copies, hu, min_fraction, cnt, csum):
+        """lookup_core without the sort of all the (minimizer, bin) entries: counts in dense per-bin arrays cnt
+        (int64) / csum (float64) of the genome's size, all zero on entry and reset on exit (reused by the
+        caller); only the bins touched are sorted. Same output as lookup_core / repeat_index_v2.lookup."""
+        nk = len(keys)
+        touched = np.empty(64, np.int64)
+        nt = 0
+        for h in hu:
+            i = np.searchsorted(keys, h)
+            if i < nk and keys[i] == h:
+                for t in range(offsets[i], offsets[i + 1]):
+                    bb = np.int64(bins[t])
+                    if cnt[bb] == 0:
+                        if nt == len(touched):
+                            nw = np.empty(2 * nt, np.int64); nw[:nt] = touched; touched = nw
+                        touched[nt] = bb; nt += 1
+                    cnt[bb] += 1; csum[bb] += copies[t]
+        if nt == 0:
+            return np.zeros(0, np.uint32), np.zeros(0, np.int64), np.zeros(0)
+        tb = np.sort(touched[:nt])
+        best = 0
+        for bb in tb:
+            if cnt[bb] > best:
+                best = cnt[bb]
+        nkeep = 0
+        for bb in tb:
+            if cnt[bb] >= min_fraction * best:
+                nkeep += 1
+        ob = np.empty(nkeep, np.uint32); osh = np.empty(nkeep, np.int64); ow = np.empty(nkeep, np.float64)
+        q = 0
+        for bb in tb:
+            if cnt[bb] >= min_fraction * best:
+                ob[q] = bb; osh[q] = cnt[bb]; ow[q] = csum[bb] / cnt[bb]; q += 1
+            cnt[bb] = 0; csum[bb] = 0.0
+        return ob, osh, ow
+else:                                                   # pragma: no cover
+    lookup_count = None

@@ -59,3 +59,24 @@ def test_score_bin_numba_equals_numpy(tmp_path):
                         assert idx.score_bin(rd, "chrA", b, **kw) == ref, (start, L, b, kw)
                         n += 1
     assert n > 1000
+
+
+@pytest.mark.skipif(not kv.HAVE_NUMBA, reason="numba not installed")
+def test_lookup_numba_equals_numpy(tmp_path):
+    """repeat_index_v2.lookup (numba: minimizers_core + lookup_count) = lookup_np, on reads of a toy genome with
+    tandem and interspersed copies; the per-bin counters are left clean."""
+    rng = np.random.default_rng(5)
+    g = rng.choice(list("ACGT"), 60000)
+    unit = rng.choice(list("ACGT"), 171)
+    g[20000:30000] = np.tile(unit, 10000 // 171 + 1)[:10000]
+    for s in (5000, 40000, 52000):
+        g[s:s + 800] = g[1000:1800]
+    genome = tmp_path / "g.fa"; genome.write_text(">chrA\n" + "".join(g) + "\n")
+    ri.build_repeat_index(genome, tmp_path / "rix", log=lambda m: None)
+    idx = ri.load_repeat_index(tmp_path / "rix")
+    for start in range(0, 59800, 173):
+        read = "".join(g[start:start + 150]).encode()
+        for mf in (0.3, 0.8):
+            a, b = ri.lookup_np(idx, read, mf), ri.lookup(idx, read, mf)
+            assert all(np.array_equal(x, y) for x, y in zip(a, b)), (start, mf)
+    assert idx["_cnt"].sum() == 0 and idx["_csum"].sum() == 0
