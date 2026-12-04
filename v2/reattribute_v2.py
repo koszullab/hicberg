@@ -225,10 +225,64 @@ def load_abundance(path, names):
     return out
 
 
+def load_array_laws(path, names):
+    """
+    Contact laws between satellite arrays measured on discriminant read pairs (2026-12-04; table written by
+    make_array_laws.py). TSV columns: label, chrom, start, end (the arrays, rows "array"), and rows "pair":
+    label_x, label_y, rate (contacts per pair of assembly positions, arbitrary unit), ref (1 for the reference pair).
+    Returns (intervals {code: (starts, ends, ids)}, rate matrix [n, n] with NaN where unmeasured, (id_x, id_y) of
+    the reference pair).
+    """
+    code = {c: i for i, c in enumerate(names)}
+    arrays, pairs = [], []
+    for line in open(path):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.rstrip("\n").split("\t")
+        if f[0] == "array":
+            arrays.append((f[1], f[2], int(f[3]), int(f[4])))
+        elif f[0] == "pair":
+            pairs.append((f[1], f[2], float(f[3]), int(f[4])))
+    ids = {lab: i for i, (lab, *_) in enumerate(arrays)}
+    rows = {}
+    for lab, c, s, e in arrays:
+        if c in code:
+            rows.setdefault(code[c], []).append((s, e, ids[lab]))
+    iv = {}
+    for c, r in rows.items():
+        r.sort()
+        a = np.array(r, dtype=np.int64)
+        iv[c] = (a[:, 0], a[:, 1], a[:, 2])
+    rate = np.full((len(arrays), len(arrays)), np.nan)
+    ref = None
+    for x, y, v, is_ref in pairs:
+        rate[ids[x], ids[y]] = rate[ids[y], ids[x]] = v
+        if is_ref:
+            ref = (ids[x], ids[y])
+    if ref is None:
+        raise ValueError(f"no reference pair in {path}")
+    return iv, rate, ref
+
+
+def _interval_ids(iv, c, p, default=-1):
+    """Id of the interval holding each (code, 1-based position), default outside (iv: {code: (starts, ends, ids)})."""
+    c, p = np.asarray(c), np.asarray(p)
+    out = np.full(len(c), default, dtype=np.int64)
+    for k, (s, e, ids) in iv.items():
+        sel = np.flatnonzero(c == k)
+        if not len(sel):
+            continue
+        q = p[sel] - 1
+        i = np.searchsorted(s, q, side="right") - 1
+        ok = (i >= 0) & (q < e[np.maximum(i, 0)])
+        out[sel[ok]] = ids[i[ok]]
+    return out
+
+
 class Laws:
     """Laws of a statistics folder, stored as flat arrays for vectorised lookups."""
 
-    def __init__(self, stats_dir, mode, circular=None, bin_size=2000, exclude=(), abundance=None):
+    def __init__(self, stats_dir, mode, circular=None, bin_size=2000, exclude=(), abundance=None, array_laws=None):
         d = Path(stats_dir)
         load = lambda name: np.load(d / name, allow_pickle=True).item()
         sizes = load(st.CHROM_SIZES)
@@ -259,6 +313,7 @@ class Laws:
         self.index_bin = 0                                  # set by set_index_bin()
         # library abundance A per interval (load_abundance), 1 outside; None: not used
         self.abundance = load_abundance(abundance, self.names) if abundance else None
+        self.array_laws = None                              # set at the end of __init__ (needs the density)
         trans = load(st.TRANS_PS)
         self.trans = np.array([[trans.get((a, b), 0.0) for b in self.names] for a in self.names])
 
@@ -285,6 +340,27 @@ class Laws:
                 self.fine = np.array([c in fine_names for c in self.names])
                 self.dens_n_fine = np.array([self.density_fine[(c, c)].shape[0] if c in fine_names else 1
                                              for c in self.names])
+
+    def calibrate_array_laws(self, path, n=20000, seed=0):
+        """
+        Contact laws between satellite arrays (load_array_laws), put on the scale of the model: kappa = mean
+        propensity (P(s) x density) of the model over random position pairs of the reference arrays (a pair well
+        reconstructed by the model, e.g. human HSat3 chr9 x chr15: map and discriminant pairs agree) / its measured
+        rate. The propensity of a combination whose ends lie in two different measured arrays is then kappa x rate.
+        """
+        iv, rate, (rx, ry) = load_array_laws(path, self.names)
+        rng = np.random.default_rng(seed)
+        pos = {}
+        for c, (s, e, ids) in iv.items():
+            for a, b, i in zip(s, e, ids):
+                pos[int(i)] = (c, int(a), int(b))
+        (cx, ax, bx), (cy, ay, by) = pos[rx], pos[ry]
+        p1 = rng.integers(ax, bx, n) + 1; p2 = rng.integers(ay, by, n) + 1
+        m = self.propensity(np.full(n, cx), p1, np.full(n, 2), np.full(n, cy), p2, np.full(n, 2))
+        m = m[np.isfinite(m)]
+        kappa = float(np.mean(m)) / rate[rx, ry]
+        self.array_laws = (iv, kappa * rate)
+        return kappa
 
     def set_index_bin(self, B):
         """Repeat-index candidates sit at bin centres: two of them in the same bin are at an
@@ -426,7 +502,17 @@ class Laws:
             return ps
         if self.mode == "standard":
             return ps * self.coverage(c1, p1) * self.coverage(c2, p2)
-        return ps * self.density_of(c1, p1, c2, p2)
+        out = ps * self.density_of(c1, p1, c2, p2)
+        if self.array_laws is not None:
+            # combinations between two different measured satellite arrays: the measured contact rate
+            iv, W = self.array_laws
+            a1, a2 = _interval_ids(iv, c1, p1), _interval_ids(iv, c2, p2)
+            sel = np.flatnonzero((a1 >= 0) & (a2 >= 0) & (a1 != a2))
+            if len(sel):
+                w = W[a1[sel], a2[sel]]
+                ok = np.isfinite(w)
+                out[sel[ok]] = w[ok]
+        return out
 
 
 def read_circular(stats_dir):
@@ -1044,6 +1130,8 @@ def _reattribute_chunk(job):
     t0 = time.time()
     laws = Laws(job["stats_dir"], job["mode"], job.get("circular"), job["bin_size"],
                 job.get("exclude", ()), abundance=job.get("abundance"))
+    if job.get("array_laws"):
+        laws.calibrate_array_laws(job["array_laws"])
     rng = np.random.default_rng(job["seed"])
     if job.get("index_only"):
         from repeat_index_v2 import RepeatIndex
@@ -1162,7 +1250,7 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
                 bin_size=2000, seed=0, sam_pairs=None, error_rate=0.01, max_combinations=0,
                 near=100_000, n_samples=256, repeat_index=None, index_only=False,
                 exclude_chroms=(), max_fallback_nm=None, requalify_nm=None, max_base_fraction=0.8,
-                abundance=None, bin_miss_points="auto"):
+                abundance=None, bin_miss_points="auto", array_laws=None):
     """
     Re-attribute all the group2 chunks of classifier_dir (in parallel, one
     process per chunk) and write output_dir/predicted.pairs.
@@ -1198,7 +1286,8 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
                 n_samples=n_samples, repeat_index=str(repeat_index) if repeat_index else None,
                 index_only=index_only, exclude=list(exclude_chroms), max_fallback_nm=max_fallback_nm,
                 requalify_nm=requalify_nm, max_base_fraction=max_base_fraction,
-                abundance=str(abundance) if abundance else None, bin_miss_points=bin_miss_points)
+                abundance=str(abundance) if abundance else None, bin_miss_points=bin_miss_points,
+                array_laws=str(array_laws) if array_laws else None)
     jobs = []
     if sam_pairs:
         for i, (s1, s2) in enumerate(sam_pairs):
@@ -1289,6 +1378,7 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
         f"mode                  : {mode}",
         cand_line,
         f"library abundance     : " + (f"weights × A(R1) × A(R2) from {abundance}" if abundance else "off"),
+        f"array laws            : " + (f"between satellite arrays, measured rates from {array_laws}" if array_laws else "off"),
         f"bin candidates        : " + (f"weighted by exp(-lambda × {bin_miss_points:.2f} × missing minimizers vs the best bin)"
                                        + (f" ({bin_miss_how})" if bin_miss_how else "")
                                        if bin_miss_points > 0 else "weighted by the copies of the shared minimizers only"),

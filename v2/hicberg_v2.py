@@ -269,6 +269,12 @@ def main():
                    help="TSV chrom_a, start_a, end_a, chrom_b, start_b, end_b, factor: density of these blocks multiplied by "
                         "the factor (laws stage), e.g. blocks between satellite arrays corrected by their contacts measured on "
                         "discriminant read pairs (factor = coupling measured / coupling of the map). Default: off (2026-12-04)")
+    p.add_argument("--array_laws", default=None,
+                   help="TSV of contact rates between satellite arrays measured on discriminant read pairs (pairs whose two "
+                        "reads carry 31-mers of a single array; make_array_laws.py): the propensity of a combination between "
+                        "two different measured arrays is the measured rate, put on the model scale by a reference pair, "
+                        "instead of P(s) x density (corrects the inter folded into intra for the reads that the sequence "
+                        "cannot assign, e.g. HSat1A of the acrocentric short arms). Default: off (2026-12-04)")
     p.add_argument("--library_abundance", default=None,
                    help="TSV chrom, start, end, A: abundance of satellite arrays (or other regions without unique "
                         "data) in the Hi-C library relative to the unique genome, measured on the raw reads with "
@@ -529,7 +535,8 @@ def main():
                            exclude_chroms=excluded, max_fallback_nm=args.max_fallback_nm,
                            requalify_nm=None if args.requalify_nm < 0 else args.requalify_nm,
                            max_base_fraction=None if args.max_base_fraction < 0 else args.max_base_fraction,
-                           abundance=args.library_abundance, bin_miss_points=args.bin_miss_points)
+                           abundance=args.library_abundance, bin_miss_points=args.bin_miss_points,
+                           array_laws=args.array_laws)
         finally:
             if staged is not None:
                 shutil.rmtree(staged, ignore_errors=True)

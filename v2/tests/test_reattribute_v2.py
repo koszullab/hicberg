@@ -456,3 +456,22 @@ def test_bin_miss_slope_within_reads():
     sc = 4.0 * sh + 10 * (sh.reshape(400, 20).mean(1)[rid]) + off      # pooled slope biased, within-read 4
     v, _ = ra.bin_miss_slope(sh, sc, 400, rid)
     assert abs(v - 4.0) < 0.2
+
+
+def test_array_laws(tmp_path):
+    """Array laws: rate between two different measured arrays replaces P(s) x density, scaled on the reference pair."""
+    t = tmp_path / "al.tsv"
+    t.write_text("# test\narray\tX\tc1\t0\t1000\narray\tY\tc2\t0\t1000\narray\tZ\tc2\t2000\t3000\n"
+                 "pair\tX\tY\t2.0\t1\npair\tX\tZ\t6.0\t0\n")
+    iv, rate, ref = ra.load_array_laws(t, ["c1", "c2"])
+    assert ref == (0, 1) and rate[0, 2] == 6.0 and np.isnan(rate[1, 2])
+    assert ra._interval_ids(iv, np.array([0, 1, 1, 1]), np.array([5, 5, 2500, 1500])).tolist() == [0, 1, 2, -1]
+    laws = ra.Laws.__new__(ra.Laws)
+    laws.mode = "full"; laws.names = ["c1", "c2"]; laws.array_laws = None
+    laws.ps = lambda c1, p1, r1, c2, p2, r2: np.full(len(c1), 0.5)
+    laws.density_of = lambda c1, p1, c2, p2: np.full(len(c1), 2.0)          # model propensity 1.0 everywhere
+    kappa = laws.calibrate_array_laws(t, n=100)
+    assert abs(kappa - 0.5) < 1e-9                                          # 1.0 / rate 2.0
+    c1 = np.array([0, 0, 1, 1]); p1 = np.array([10, 10, 10, 1500]); c2 = np.array([1, 1, 1, 1]); p2 = np.array([10, 2500, 2500, 10])
+    out = laws.propensity(c1, p1, np.full(4, 2), c2, p2, np.full(4, 2))
+    assert np.allclose(out, [1.0, 3.0, 1.0, 1.0])                          # X-Y: 0.5 x 2 ; X-Z: 0.5 x 6 ; Y-Z unmeasured ; outside
