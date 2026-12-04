@@ -25,6 +25,8 @@ streaming_classifier_v2.py):
         ps        P(s) (orientation, distance) or trans P(s)
         standard  P(s) × coverage(R1) × coverage(R2)
         full      P(s) × density(R1, R2)
+     × the alignment weights (or copies) of the two candidates, and, with a library-abundance table,
+     × A(R1) × A(R2) (load_abundance)
   4. one combination drawn per pair (weighted, seeded → reproducible)
   5. predicted.pairs: same format as unrescued.pairs + the numbers of
      candidates of R1 and R2
@@ -194,10 +196,39 @@ def load_density(path):
     return np.load(path, allow_pickle=True).item()
 
 
+def load_abundance(path, names):
+    """
+    Library-abundance table (2026-12-03): TSV chrom, start, end, A (0-based half-open; '#' comments).
+    A = abundance of the interval in the Hi-C library relative to the unique genome (occurrences of its
+    own 31-mers in the raw reads per copy of the assembly / the same for unique control 31-mers): copies
+    gained or lost by the cell line × bias of the protocol (digestion, ligation). Meant for the regions
+    where neither the density nor the coverage can be measured from unique pairs (satellite arrays):
+    there the ambiguous reads would otherwise be shared ∝ copies of the assembly. Elsewhere A = 1.
+    Returns {chrom code: (starts, ends, A)} sorted by start.
+    """
+    code = {c: i for i, c in enumerate(names)}
+    rows = {}
+    for line in open(path):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.split("\t")
+        if f[0] not in code:
+            continue
+        rows.setdefault(code[f[0]], []).append((int(f[1]), int(f[2]), float(f[3])))
+    out = {}
+    for c, r in rows.items():
+        r.sort()
+        a = np.array(r, dtype=np.float64)
+        if (a[1:, 0] < a[:-1, 1]).any():
+            raise ValueError(f"overlapping library-abundance intervals on {names[c]} ({path})")
+        out[c] = (a[:, 0].astype(np.int64), a[:, 1].astype(np.int64), a[:, 2])
+    return out
+
+
 class Laws:
     """Laws of a statistics folder, stored as flat arrays for vectorised lookups."""
 
-    def __init__(self, stats_dir, mode, circular=None, bin_size=2000, exclude=()):
+    def __init__(self, stats_dir, mode, circular=None, bin_size=2000, exclude=(), abundance=None):
         d = Path(stats_dir)
         load = lambda name: np.load(d / name, allow_pickle=True).item()
         sizes = load(st.CHROM_SIZES)
@@ -226,6 +257,8 @@ class Laws:
                 self.law[k, t, :len(law[c])] = law[c]
         self.law[:, 3] = (self.law[:, 0] + self.law[:, 1] + 2 * self.law[:, 2]) / 4
         self.index_bin = 0                                  # set by set_index_bin()
+        # library abundance A per interval (load_abundance), 1 outside; None: not used
+        self.abundance = load_abundance(abundance, self.names) if abundance else None
         trans = load(st.TRANS_PS)
         self.trans = np.array([[trans.get((a, b), 0.0) for b in self.names] for a in self.names])
 
@@ -286,6 +319,22 @@ class Laws:
                     sub = out[cis]
                     sub[same] = self.law_same_bin[c[same]]
                     out[cis] = sub
+        return out
+
+    def abundance_of(self, c, p):
+        """Library abundance of each position (1 outside the table's intervals, or without a table)."""
+        c, p = np.asarray(c), np.asarray(p)
+        out = np.ones(len(c))
+        if not self.abundance:
+            return out
+        for k, (s, e, a) in self.abundance.items():
+            sel = np.flatnonzero(c == k)
+            if not len(sel):
+                continue
+            q = p[sel] - 1                                  # 1-based positions -> 0-based
+            i = np.searchsorted(s, q, side="right") - 1
+            ok = (i >= 0) & (q < e[np.maximum(i, 0)])
+            out[sel[ok]] = a[i[ok]]
         return out
 
     def coverage(self, c, p):
@@ -572,10 +621,15 @@ def _draw_pairs(pairs, laws, out_fh, rng, stats, repeat_index=None, batch_combin
     """
 
     def as_arrays(c):
-        return (np.array([laws.code[a[0]] for a in c], dtype=np.int64),
-                np.array([a[1] for a in c], dtype=np.int64),
-                np.array([a[2] for a in c], dtype=np.int8),
-                np.array([a[3] for a in c], dtype=np.float64))
+        """(codes, positions, strands, weights); the weights carry the library abundance A of each candidate
+        (Laws.abundance_of) when a table is given: the weight of a combination is then propensity × a1 × a2
+        × A1 × A2, in the batched and in the hierarchical draws alike."""
+        codes = np.array([laws.code[a[0]] for a in c], dtype=np.int64)
+        pos = np.array([a[1] for a in c], dtype=np.int64)
+        w = np.array([a[3] for a in c], dtype=np.float64)
+        if laws.abundance is not None:
+            w = w * laws.abundance_of(codes, pos)
+        return codes, pos, np.array([a[2] for a in c], dtype=np.int8), w
 
     def choices(cand, seq, quals):
         """Exact placements [(pos, rev)] of a chosen candidate (several ties for an index bin)."""
@@ -784,7 +838,8 @@ _COMP = bytes.maketrans(b"ACGTN", b"TGCAN")
 
 
 def index_read_candidates(repeat_index, codes, seq, qual, hit, as_delta, lam, max_scored=50,
-                          min_fraction=0.3, stats=None, max_fallback_nm=None, requalify_nm=None):
+                          min_fraction=0.3, stats=None, max_fallback_nm=None, requalify_nm=None,
+                          bin_miss_points=0.0):
     """
     Candidates of one group2 read for the index-only re-attribution (see
     reattribute_index_stream). hit = first alignment (chrom, 5' position, is_reverse, AS,
@@ -795,6 +850,12 @@ def index_read_candidates(repeat_index, codes, seq, qual, hit, as_delta, lam, ma
     exactly and their first alignments converged on a few loci (piles chr16:52.18 Mb,
     chr14:8.27 Mb, 2026-11-25). None = off; needs the NM of the hits (classification of
     2026-11-25 or later; -1 = unknown, kept).
+    bin_miss_points > 0: the bin candidates (reads with > max_scored bins, not aligned before the draw) are
+    weighted by exp(-lam × bin_miss_points × missing minimizers relative to the best bin), i.e. the
+    alignment-score likelihood with bin_miss_points AS points per missing minimizer (human, k31 w10: 3.4 from
+    the regression of score_bin on the shared minimizers over 878 k bins). Without it the bins of the
+    HSat1A arrays of other chromosomes, which lack the read's array-specific variants, weighed as much as the
+    true ones (true array 0.53 of the weight, 0.79 with it, 0.84 if every bin is aligned; 2026-12-03).
     """
     stats = stats if stats is not None else _new_stats()
     anchor = None
@@ -813,14 +874,17 @@ def index_read_candidates(repeat_index, codes, seq, qual, hit, as_delta, lam, ma
             stats["unplaceable_unique"] += 1
             return [], False
         return ([(chrom, pos, int(rev), 1.0, -1)] if chrom in codes else []), False
-    chroms, starts, w = repeat_index.candidates(seq, min_fraction)
+    miss = lam * bin_miss_points if bin_miss_points > 0 and np.isfinite(lam) else 0.0
+    cand = (lambda x: repeat_index.candidates(x, min_fraction, miss)) if miss > 0 else \
+        (lambda x: repeat_index.candidates(x, min_fraction))
+    chroms, starts, w = cand(seq)
     if len(chroms) == 0 and hasattr(repeat_index, "reference_segment"):
         # no repeated minimizer in the read itself (often one error in a short read): the reference
         # at its first alignment carries the copies; the read itself is then scored in each bin
         # (mosquito: mito reads with an error had been left on the chr3 NUMT, 2026-11-25)
         ref = repeat_index.reference_segment(chrom, pos, rev, len(seq))
         if ref:
-            chroms, starts, w = repeat_index.candidates(ref, min_fraction)
+            chroms, starts, w = cand(ref)
             if len(chroms):
                 stats["index_ref_lookup"] += 1
                 # the read in its sequenced orientation, the reference on the forward strand: the
@@ -873,7 +937,8 @@ def reattribute_index_stream(fastq1, fastq2, hits, laws, out_fh, rng, repeat_ind
                              error_rate=0.01, max_scored=50, min_fraction=0.3,
                              batch_combinations=2_000_000, max_combinations=0, near=100_000,
                              n_samples=256, index_limit=200_000, near_index=20_000,
-                             max_fallback_nm=None, requalify_nm=None, max_base_fraction=0.8):
+                             max_fallback_nm=None, requalify_nm=None, max_base_fraction=0.8,
+                             bin_miss_points=0.0):
     """
     Index-only re-attribution (no second bowtie2 alignment): the candidates of each group2
     read come from the first alignment and the repeat index (repeat_index_v2.RepeatIndex):
@@ -900,7 +965,8 @@ def reattribute_index_stream(fastq1, fastq2, hits, laws, out_fh, rng, repeat_ind
 
     def candidates(seq, qual, hit):
         return index_read_candidates(repeat_index, laws.code, seq, qual, hit, as_delta, lam,
-                                     max_scored, min_fraction, stats, max_fallback_nm, requalify_nm)
+                                     max_scored, min_fraction, stats, max_fallback_nm, requalify_nm,
+                                     bin_miss_points)
 
     def pairs():
         for (n1, s1, u1), (n2, s2, u2), (nh, h1, h2) in zip(read_fastq(fastq1), read_fastq(fastq2),
@@ -977,7 +1043,7 @@ def _reattribute_chunk(job):
     """
     t0 = time.time()
     laws = Laws(job["stats_dir"], job["mode"], job.get("circular"), job["bin_size"],
-                job.get("exclude", ()))
+                job.get("exclude", ()), abundance=job.get("abundance"))
     rng = np.random.default_rng(job["seed"])
     if job.get("index_only"):
         from repeat_index_v2 import RepeatIndex
@@ -990,7 +1056,8 @@ def _reattribute_chunk(job):
                                              n_samples=job.get("n_samples", 256),
                                              max_fallback_nm=job.get("max_fallback_nm"),
                                              requalify_nm=job.get("requalify_nm"),
-                                             max_base_fraction=job.get("max_base_fraction", 0.8))
+                                             max_base_fraction=job.get("max_base_fraction", 0.8),
+                                             bin_miss_points=job.get("bin_miss_points", 0.0))
         stats["seconds"] = time.time() - t0
         return stats
     repeat_index = saturation = None
@@ -1028,11 +1095,74 @@ def _reattribute_chunk(job):
     return stats
 
 
+BIN_MISS_DEFAULT = 3.4      # AS points per missing minimizer, human k31 w10 (fallback of the calibration)
+
+
+def bin_miss_slope(shared, scores, n_reads, read_ids=None, min_reads=200, min_bins=2000, lo=1.0, hi=8.0):
+    """
+    Slope of the exact alignment score (score_bin) against the number of read minimizers shared by a bin
+    (calibrate_bin_miss): AS points per missing minimizer. WITHIN reads (read_ids: deviations from each read's
+    means; the weight only compares the bins of one read): pooled over reads, the slope mixes reads of different
+    lengths / qualities (human pilot: pooled 10.8, within-read 4.75). Falls back to BIN_MISS_DEFAULT with too few
+    data or a slope outside [lo, hi]. Returns (points, how).
+    """
+    shared, scores = np.asarray(shared, float), np.asarray(scores, float)
+    if n_reads < min_reads or len(shared) < min_bins or np.ptp(shared) == 0:
+        return BIN_MISS_DEFAULT, f"default {BIN_MISS_DEFAULT:g} ({n_reads} reads, {len(shared)} bins: too few to calibrate)"
+    if read_ids is not None:
+        r = np.unique(np.asarray(read_ids), return_inverse=True)[1]
+        cnt = np.bincount(r)
+        shared = shared - (np.bincount(r, shared) / cnt)[r]
+        scores = scores - (np.bincount(r, scores) / cnt)[r]
+    slope = float(np.polyfit(shared, scores, 1)[0])
+    if not lo <= slope <= hi:
+        return BIN_MISS_DEFAULT, f"default {BIN_MISS_DEFAULT:g} (calibrated slope {slope:.2f} outside [{lo:g}, {hi:g}])"
+    return slope, f"calibrated on {n_reads} reads, {len(shared)} bins: {slope:.2f} AS points per missing minimizer"
+
+
+def calibrate_bin_miss(fastqs, repeat_index_prefix, max_reads=1500, bins_per_read=30, max_scored=50,
+                       min_fraction=0.3, max_records=400_000, seed=0):
+    """
+    Automatic calibration of --bin_miss_points (2026-12-04): group2 reads with > max_scored candidate bins (the
+    bin path, not aligned before the draw) are taken from the first chunk; up to bins_per_read of their bins
+    (the best one always) are aligned with score_bin, and the exact score is regressed on the number of read
+    minimizers each bin shares, within reads (bin_miss_slope). Human k31 w10: simulated HSat1A reads 3.39 (pooled),
+    real reads of the pilot 4.75 (the cost saturates: 1 missing minimizer ~29 points, > 4 ~60; any value >= ~2 makes
+    the bins lacking minimizers negligible, see score_bin_check/diag2.py). Deterministic
+    (seed), a few minutes. Returns (points, how).
+    """
+    from repeat_index_v2 import RepeatIndex, lookup, bin_to_chrom
+    ri = RepeatIndex(repeat_index_prefix)
+    rng = np.random.default_rng(seed)
+    sh, sc, rid, n_reads, n_rec = [], [], [], 0, 0
+    for fq in fastqs:
+        with open(fq, "rb") as fh:
+            while n_reads < max_reads and n_rec < max_records:
+                head = fh.readline()
+                if not head:
+                    break
+                seq = fh.readline().rstrip(); fh.readline(); qual = fh.readline().rstrip()
+                n_rec += 1
+                bins, shared, _ = lookup(ri.idx, seq, min_fraction)
+                if len(bins) <= max_scored:
+                    continue
+                pick = np.unique(np.r_[np.argmax(shared), rng.choice(len(bins), min(bins_per_read, len(bins)), replace=False)])
+                c, start = bin_to_chrom(ri.idx, bins[pick])
+                got = False
+                for k, (ci, b) in enumerate(zip(c, start)):
+                    s = ri.score_bin(seq, ri.chroms[ci], int(b), qual)[0]
+                    if s is not None:
+                        sh.append(int(shared[pick[k]])); sc.append(float(s)); rid.append(n_rec); got = True
+                n_reads += got
+    return bin_miss_slope(sh, sc, n_reads, rid)
+
+
 def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
                 max_alignments="100", as_delta=30, n_workers=1, threads=1, circular=None,
                 bin_size=2000, seed=0, sam_pairs=None, error_rate=0.01, max_combinations=0,
                 near=100_000, n_samples=256, repeat_index=None, index_only=False,
-                exclude_chroms=(), max_fallback_nm=None, requalify_nm=None, max_base_fraction=0.8):
+                exclude_chroms=(), max_fallback_nm=None, requalify_nm=None, max_base_fraction=0.8,
+                abundance=None, bin_miss_points="auto"):
     """
     Re-attribute all the group2 chunks of classifier_dir (in parallel, one
     process per chunk) and write output_dir/predicted.pairs.
@@ -1050,12 +1180,25 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
     t0 = time.time()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    # bin candidates weighted by the missing minimizers (index_read_candidates): "auto" = calibrated on the data
+    bin_miss_how = ""
+    if bin_miss_points == "auto":
+        first = sorted(Path(classifier_dir).glob("group2_1_chunk*.fastq"))
+        if index_only and repeat_index and first:
+            f1 = min(first, key=lambda p: int(re.search(r"chunk(\d+)", p.name).group(1)))
+            bin_miss_points, bin_miss_how = calibrate_bin_miss(
+                [f1, f1.with_name(f1.name.replace("group2_1_", "group2_2_"))], repeat_index)
+            print(f"bin candidates: {bin_miss_how}", flush=True)
+        else:
+            bin_miss_points, bin_miss_how = 0.0, "off (not index-only)"
+    bin_miss_points = float(bin_miss_points)
     base = dict(stats_dir=str(stats_dir), mode=mode, circular=circular, bin_size=bin_size,
                 index=index, max_alignments=max_alignments, threads=threads, as_delta=as_delta,
                 error_rate=error_rate, max_combinations=max_combinations, near=near,
                 n_samples=n_samples, repeat_index=str(repeat_index) if repeat_index else None,
                 index_only=index_only, exclude=list(exclude_chroms), max_fallback_nm=max_fallback_nm,
-                requalify_nm=requalify_nm, max_base_fraction=max_base_fraction)
+                requalify_nm=requalify_nm, max_base_fraction=max_base_fraction,
+                abundance=str(abundance) if abundance else None, bin_miss_points=bin_miss_points)
     jobs = []
     if sam_pairs:
         for i, (s1, s2) in enumerate(sam_pairs):
@@ -1145,6 +1288,10 @@ def reattribute(classifier_dir, stats_dir, output_dir, index=None, mode="full",
     lines = [
         f"mode                  : {mode}",
         cand_line,
+        f"library abundance     : " + (f"weights × A(R1) × A(R2) from {abundance}" if abundance else "off"),
+        f"bin candidates        : " + (f"weighted by exp(-lambda × {bin_miss_points:.2f} × missing minimizers vs the best bin)"
+                                       + (f" ({bin_miss_how})" if bin_miss_how else "")
+                                       if bin_miss_points > 0 else "weighted by the copies of the shared minimizers only"),
         f"pairs                 : {total['pairs']}",
         f"placed                : {total['placed']}",
         f"unplaced              : {total['unplaced']} (a mate without candidate"

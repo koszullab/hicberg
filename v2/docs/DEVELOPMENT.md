@@ -1924,3 +1924,25 @@ fast folder for the re-attribution, removed afterwards; `stage_fast`, test). `lo
 `lookup_count` with dense per-bin counters instead of sorting all the (minimizer, bin) entries; `lookup_np` kept):
 identical output (bench md5 736faba2...), lookup 42 -> 29 s, bench 157 -> 150 s CPU. Remaining: `score_bin_core` 30 s
 (sort of the bin's k-mers at each call: a per-bin cache is the next step), hierarchical draw 33 s, candidate lists 16 s.
+
+### Bin candidates weighted by their missing minimizers; library abundance; bowtie2 preset (2026-12-03/04)
+
+- **--bin_miss_points (default auto)**: reads with > 50 candidate bins (94 % of the HSat1A reads, median 3,574
+  bins) are not aligned before the draw; their bins weighed the copies of the shared minimizers only, whatever the
+  number shared (>= 30 % of the best bin): the HSat1A bins of other chromosomes, lacking the read's array-specific
+  variants, weighed as much as the true ones (true array 0.53 of the weight = its share of the bins). Now
+  weight x exp(-lambda x points x missing minimizers vs the best bin). Calibration (calibrate_bin_miss): score_bin of
+  up to 30 bins of 1,500 group2 reads of the first chunk regressed on the shared minimizers, WITHIN reads (pooled the
+  slope mixes reads: 10.8 on the human pilot); human pilot 4.63 (simulated HSat1A 3.39), 33 s. The cost saturates
+  (1 missing ~29 points, > 4 ~60): any value >= ~2 makes such bins negligible (true-array share mu 2: 0.78, 4: 0.80,
+  every bin aligned 0.84). Truth tests (EVO human/truth_trans_satellites/score_bin_check): intra chr13 HSat1A #1
+  66 -> 93 % right, inter HSat1A 0-1 -> 12-48 %, inter HSat3 94 -> 99.8 %; realistic mixture: inter HSat1A 35 ->
+  65 % of the truth. Human pilot (RSG5 pilot_abundance/missbin): HSat1A contacts between arrays of different
+  chromosomes 1.9 -> 5.8 % (truth of the mixture, measured on discriminant read pairs: 5.9 %), HSat1A contacts -20 %,
+  time unchanged (1 h 46).
+- **--library_abundance TSV** (off by default): A per interval (satellite arrays), weights x A(R1) x A(R2), A = excess
+  of the array's own 31-mers in the raw Hi-C reads (cell-line copies x protocol bias). Pilot: small effect on the
+  satellite budget (mean |log(map / A)| 1.242 -> 1.212; chr9 HSat3 excess unchanged); kept as an option.
+- **--align_preset** very-sensitive-local (default) | sensitive-local: x1.75 faster, ~1.4-1.8 % of the ambiguous reads
+  classified unique (second site not found), half caught by --verify_unique; a stricter MAPQ does not recover them
+  (MAPQ 40: 0.3-0.8 % left, +11-15 % unique reads sent to the re-attribution). Default unchanged.

@@ -6,7 +6,7 @@ Stages (--start_stage / --exit_stage to run a part only):
   index        bowtie2 index of the genome (skipped if --index is given or exists)
   mappability  theoretical mappability, k = read length (bowtie2 by default, or GenMap,
                or a given bedgraph; --mappability none to skip)
-  align        bowtie2 --very-sensitive-local --reorder on R1 and R2
+  align        bowtie2 --very-sensitive-local (--align_preset) --reorder on R1 and R2
   classify     streaming_classifier_v2: group0 / group1 (unrescued.pairs) / group2 chunks
   stats        statistics_v2: P(s), coverage, density + checkpoint plots
                → stop here (--exit_stage stats) to check the laws, then --start_stage rescue
@@ -249,11 +249,27 @@ def main():
                    help="Index-only mode: a read without any index candidate whose first alignment has "
                         "NM >= this value is not placed (its pair is unplaced): degraded satellite reads "
                         "that piled up at a few loci. Default: off (under test, 2026-11-25)")
+    p.add_argument("--align_preset", choices=["very-sensitive-local", "sensitive-local"], default="very-sensitive-local",
+                   help="bowtie2 preset of the first alignment. sensitive-local: x1.75 faster, but ~1.4 %% (R1) / 1.8 %% "
+                        "(R2) of the reads ambiguous with very-sensitive-local are classified unique (second site not "
+                        "found), about half of them caught by --verify_unique (human Arima, 2026-12-03). Default "
+                        "very-sensitive-local")
     p.add_argument("--max_base_fraction", type=float, default=0.8,
                    help="Index-only mode: a group2 pair with a read made at >= this fraction of one base "
                         "(poly-G / poly-C reads of the two-colour Illumina chemistry) is not re-attributed "
                         "(they piled up on the longest G / C homopolymers, chr7:86.5 Mb in the human run v3). "
                         "Default 0.8; -1 = off")
+    p.add_argument("--bin_miss_points", default="auto",
+                   help="Index-only mode: AS points per read minimizer missing from a bin candidate relative to the "
+                        "best bin (reads with > 50 candidate bins, not aligned before the draw); the bin weight is "
+                        "multiplied by exp(-lambda x points x missing). auto (default): calibrated on the first group2 "
+                        "chunk (regression of score_bin on the shared minimizers; human k31 w10: 3.4); a number; 0 = off "
+                        "(before 2026-12-04). Separates the satellite arrays (HSat1A: true array 0.53 -> 0.79 of the weight)")
+    p.add_argument("--library_abundance", default=None,
+                   help="TSV chrom, start, end, A: abundance of satellite arrays (or other regions without unique "
+                        "data) in the Hi-C library relative to the unique genome, measured on the raw reads with "
+                        "their own 31-mers; the weight of a candidate there is multiplied by A (instead of sharing "
+                        "the reads in proportion to the copies of the assembly). Default: off (prototype, 2026-12-03)")
     p.add_argument("--fast_dir", default=None,
                    help="Fast local folder (e.g. on the system SSD) where the laws and the repeat index are copied "
                         "for the re-attribution, then removed: the workers read them in random order (human run: "
@@ -442,7 +458,7 @@ def main():
         for fq, sam in ((args.fastq1, sam1), (args.fastq2, sam2)):
             log(f"bowtie2 {Path(fq).name} ...")
             with open(str(sam) + ".log", "w") as lg:
-                subprocess.run(["bowtie2", "--very-sensitive-local", "--reorder", "-p", str(args.cpus),
+                subprocess.run(["bowtie2", f"--{args.align_preset}", "--reorder", "-p", str(args.cpus),
                                 "-x", index, "-U", str(fq), "-S", str(sam)], check=True, stderr=lg)
 
     # --- classify ---
@@ -507,7 +523,8 @@ def main():
                            max_combinations=args.max_combinations,
                            exclude_chroms=excluded, max_fallback_nm=args.max_fallback_nm,
                            requalify_nm=None if args.requalify_nm < 0 else args.requalify_nm,
-                           max_base_fraction=None if args.max_base_fraction < 0 else args.max_base_fraction)
+                           max_base_fraction=None if args.max_base_fraction < 0 else args.max_base_fraction,
+                           abundance=args.library_abundance, bin_miss_points=args.bin_miss_points)
         finally:
             if staged is not None:
                 shutil.rmtree(staged, ignore_errors=True)

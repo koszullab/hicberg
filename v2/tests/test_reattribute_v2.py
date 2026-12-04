@@ -401,3 +401,58 @@ def test_low_complexity_reads():
     assert not ra.low_complexity(b"TTAGGG" * 25)                                    # telomere
     assert not ra.low_complexity(b"ACGT" * 37)
     assert ra.low_complexity(b"NNNN")
+
+
+def test_library_abundance(tmp_path):
+    """Library abundance: A inside the intervals (1-based positions), 1 outside / other chromosomes / without table."""
+    import reattribute_v2 as ra
+    t = tmp_path / "ab.tsv"
+    t.write_text("# chrom start end A\nc1\t100\t200\t2.5\nc1\t300\t400\t0.5\nzz\t0\t10\t9\n")
+    ab = ra.load_abundance(t, ["c1", "c2"])
+    laws = ra.Laws.__new__(ra.Laws)
+    laws.abundance = ab
+    c = np.array([0, 0, 0, 0, 0, 1])
+    p = np.array([100, 101, 200, 201, 350, 150])        # 1-based: 100 -> 0-based 99 (outside), 101 -> 100 (in)
+    assert np.allclose(laws.abundance_of(c, p), [1, 2.5, 2.5, 1, 0.5, 1])
+    laws.abundance = None
+    assert np.allclose(laws.abundance_of(c, p), 1)
+    t.write_text("c1\t100\t200\t2\nc1\t150\t250\t3\n")
+    with pytest.raises(ValueError):
+        ra.load_abundance(t, ["c1"])
+
+
+def test_bin_miss_cost():
+    """candidates(miss_cost): bins lacking minimizers of the read weigh exp(-cost x missing) less; 0 = unchanged."""
+    import repeat_index_v2 as rix
+
+    class Fake(rix.RepeatIndex):
+        def __init__(self):
+            self.idx = {}; self.chroms = ["c"]
+    orig = rix.lookup, rix.bin_to_chrom
+    try:
+        rix.lookup = lambda idx, seq, mf: (np.array([0, 1]), np.array([10, 8]), np.array([3.0, 3.0]))
+        rix.bin_to_chrom = lambda idx, b: (np.zeros(len(b), int), b * 2000)
+        f = Fake()
+        assert np.allclose(f.candidates(b"A", 0.3)[2], [3, 3])
+        assert np.allclose(f.candidates(b"A", 0.3, 1.0)[2], [3, 3 * np.exp(-2)])
+    finally:
+        rix.lookup, rix.bin_to_chrom = orig
+
+
+def test_bin_miss_slope():
+    """Calibration of --bin_miss_points: slope of the score on the shared minimizers; fallbacks."""
+    rng = np.random.default_rng(0)
+    sh = rng.integers(5, 25, 5000); sc = 218 + 3.4 * sh + rng.normal(0, 5, 5000)
+    v, how = ra.bin_miss_slope(sh, sc, 500)
+    assert abs(v - 3.4) < 0.1 and "calibrated" in how
+    assert ra.bin_miss_slope(sh, sc, 10)[0] == ra.BIN_MISS_DEFAULT                      # too few reads
+    assert ra.bin_miss_slope(sh, 300 - 20 * sh, 500)[0] == ra.BIN_MISS_DEFAULT          # slope outside [1, 8]
+
+
+def test_bin_miss_slope_within_reads():
+    """Within-read slope: a read-level offset (length, quality) does not bias it."""
+    rng = np.random.default_rng(1)
+    rid = np.repeat(np.arange(400), 20); off = rng.normal(0, 50, 400)[rid]; sh = rng.integers(5, 25, len(rid))
+    sc = 4.0 * sh + 10 * (sh.reshape(400, 20).mean(1)[rid]) + off      # pooled slope biased, within-read 4
+    v, _ = ra.bin_miss_slope(sh, sc, 400, rid)
+    assert abs(v - 4.0) < 0.2

@@ -358,12 +358,17 @@ class RepeatIndex:
             self.layout[name] = (int(o), int(n))
         self.anchor_k = 21
 
-    def candidates(self, seq, min_fraction=0.8):
+    def candidates(self, seq, min_fraction=0.8, miss_cost=0.0):
         """(chrom names, bin starts, weights) of the bins sharing >= min_fraction of the best
-        bin's read minimizers; weight = copies of the shared minimizers in the bin."""
-        bins, _, w = lookup(self.idx, seq, min_fraction)
+        bin's read minimizers; weight = copies of the shared minimizers in the bin, × exp(-miss_cost ×
+        (minimizers shared by the best bin - by this bin)) if miss_cost > 0 (2026-12-03: the bins of a
+        satellite array that lack the read's array-specific variants weigh less; see
+        reattribute_v2.index_read_candidates)."""
+        bins, shared, w = lookup(self.idx, seq, min_fraction)
         if len(bins) == 0:
             return [], np.zeros(0, np.int64), np.zeros(0)
+        if miss_cost > 0:
+            w = w * np.exp(-miss_cost * (shared.max() - shared))
         c, start = bin_to_chrom(self.idx, bins)
         return [self.chroms[i] for i in c], start, w
 
