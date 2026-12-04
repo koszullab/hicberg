@@ -816,3 +816,42 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def read_density_blocks(path):
+    """Block corrections of the density (TSV: chrom_a, start_a, end_a, chrom_b, start_b, end_b, factor[, label];
+    '#' comments; 0-based half-open)."""
+    out = []
+    for line in open(path):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = line.rstrip("\n").split("\t")
+        out.append((f[0], int(f[1]), int(f[2]), f[3], int(f[4]), int(f[5]), float(f[6])))
+    return out
+
+
+def correct_density_blocks(maps, names, bin_size, blocks):
+    """
+    Multiply the density of the bins of each block (rows: interval a, columns: interval b, and the mirrored block)
+    by its factor (2026-12-04). Use: blocks between satellite arrays whose contacts were measured independently on
+    discriminant read pairs (pairs whose two reads carry 31-mers of a single array): factor = coupling measured /
+    coupling of the reconstructed map (contacts(X, Y) / sqrt(contacts(X, X) contacts(Y, Y))), which corrects the
+    density of masked bands filled from the flanks (inter between acrocentric short arms 4-14 x too low, intra between
+    arrays of one chromosome 2-4 x too high, human pilot). maps: {(chrom_a, chrom_b): block} with chrom_a before
+    chrom_b in `names` (statistics_v2 order). Returns the number of bins changed.
+    """
+    pos = {c: i for i, c in enumerate(names)}
+    n_changed = 0
+    for ca, a0, a1, cb, b0, b1, fac in blocks:
+        if ca not in pos or cb not in pos:
+            continue
+        if pos[ca] > pos[cb]:
+            ca, a0, a1, cb, b0, b1 = cb, b0, b1, ca, a0, a1
+        blk = maps[(ca, cb)]
+        ra = np.arange(a0 // bin_size, min((a1 - 1) // bin_size + 1, blk.shape[0]))
+        rb = np.arange(b0 // bin_size, min((b1 - 1) // bin_size + 1, blk.shape[1]))
+        blk[np.ix_(ra, rb)] *= fac
+        if ca == cb:                                   # intra block: its mirror too (disjoint intervals)
+            blk[np.ix_(rb, ra)] *= fac
+        n_changed += len(ra) * len(rb) * (2 if ca == cb else 1)
+    return n_changed

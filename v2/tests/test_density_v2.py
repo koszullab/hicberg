@@ -388,3 +388,16 @@ def test_fill_masked_lines_merges_islands_of_large_bands_only():
     out = dv.fill_masked_lines(z, bad, np.zeros(2, bool), flank=5, gap=10, big=20)
     assert not np.allclose(out[60:63, 0], z[60:63, 0])  # island filled
     assert np.allclose(out[153:156, 0], z[153:156, 0])  # rows between the small runs kept
+
+
+def test_correct_density_blocks(tmp_path):
+    """Block correction: the bins of interval a x interval b (and the mirror of an intra block) are multiplied."""
+    import density_v2 as dn
+    maps = {("c1", "c1"): np.ones((10, 10)), ("c1", "c2"): np.ones((10, 5)), ("c2", "c2"): np.ones((5, 5))}
+    t = tmp_path / "b.tsv"
+    t.write_text("# test\nc1\t0\t200\tc1\t500\t700\t3\nc2\t0\t100\tc1\t900\t1000\t0.5\n")
+    n = dn.correct_density_blocks(maps, ["c1", "c2"], 100, dn.read_density_blocks(t))
+    m = maps[("c1", "c1")]
+    assert m[0, 5] == 3 and m[6, 1] == 3 and m[0, 0] == 1 and m[2, 5] == 1
+    assert maps[("c1", "c2")][9, 0] == 0.5 and maps[("c1", "c2")][8, 0] == 1    # swapped order handled
+    assert n == 2 * 2 * 2 + 1

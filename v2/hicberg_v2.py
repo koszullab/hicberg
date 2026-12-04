@@ -265,6 +265,10 @@ def main():
                         "multiplied by exp(-lambda x points x missing). auto (default): calibrated on the first group2 "
                         "chunk (regression of score_bin on the shared minimizers; human k31 w10: 3.4); a number; 0 = off "
                         "(before 2026-12-04). Separates the satellite arrays (HSat1A: true array 0.53 -> 0.79 of the weight)")
+    p.add_argument("--density_blocks", default=None,
+                   help="TSV chrom_a, start_a, end_a, chrom_b, start_b, end_b, factor: density of these blocks multiplied by "
+                        "the factor (laws stage), e.g. blocks between satellite arrays corrected by their contacts measured on "
+                        "discriminant read pairs (factor = coupling measured / coupling of the map). Default: off (2026-12-04)")
     p.add_argument("--library_abundance", default=None,
                    help="TSV chrom, start, end, A: abundance of satellite arrays (or other regions without unique "
                         "data) in the Hi-C library relative to the unique genome, measured on the raw reads with "
@@ -501,7 +505,8 @@ def main():
                                coverage_min_fraction=args.coverage_min_fraction,
                                density_masked=args.density_masked,
                                coverage_context_kb=args.coverage_context_kb,
-                               display_names=mx.display_names(args.genome))
+                               display_names=mx.display_names(args.genome),
+                               density_blocks=args.density_blocks)
         if args.exit_stage == "stats":
             log(f"Checkpoint: check {dirs['statistics'] / 'plots'}, then run again with "
                 f"--start_stage rescue")

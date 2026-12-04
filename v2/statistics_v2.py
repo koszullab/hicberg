@@ -729,7 +729,7 @@ def generate_statistics(pairs_path, chrom_sizes_path, output_dir, bin_size=2000,
                         density_reproducibility=0.8, density_bin_size=None, plot_chroms=None,
                         density_refine=True, ps_linear_until=0, ps_linear_step=2, display_names=None,
                         density_min_distance=2000, density_masked="interpolate",
-                        coverage_context_kb=100, coverage_context_fraction=0.8):
+                        coverage_context_kb=100, coverage_context_fraction=0.8, density_blocks=None):
     """
     Compute and save the statistical laws, then (plots=True) their PDF plots
     in output_dir/plots, to be checked before running the re-attribution.
@@ -923,6 +923,10 @@ def generate_statistics(pairs_path, chrom_sizes_path, output_dir, bin_size=2000,
                                n_min_trans=int(density_n_min_trans), weights=weights,
                                masked=density_masked, diag=diag)
         maps = {k: v.astype(np.float32) for k, v in maps.items()}
+        if density_blocks:
+            # blocks between satellite arrays corrected by an independent measure (discriminant read pairs)
+            nb_ = dn.correct_density_blocks(maps, list(chrom_sizes), db, dn.read_density_blocks(density_blocks))
+            print(f"  density blocks corrected from {density_blocks}: {nb_} bins", flush=True)
         np.save(output_dir / DENSITY_MIN_DIST, int(density_min_distance))
         np.save(output_dir / DENSITY_MAP, maps)
         np.save(output_dir / DENSITY_BIN, db)
