@@ -475,3 +475,18 @@ def test_array_laws(tmp_path):
     c1 = np.array([0, 0, 1, 1]); p1 = np.array([10, 10, 10, 1500]); c2 = np.array([1, 1, 1, 1]); p2 = np.array([10, 2500, 2500, 10])
     out = laws.propensity(c1, p1, np.full(4, 2), c2, p2, np.full(4, 2))
     assert np.allclose(out, [1.0, 3.0, 1.0, 1.0])                          # X-Y: 0.5 x 2 ; X-Z: 0.5 x 6 ; Y-Z unmeasured ; outside
+
+
+def test_array_laws_coupling(tmp_path):
+    """Coupling table: W(X, Y) = R x sqrt(M_X M_Y), M = mean model propensity inside each array."""
+    t = tmp_path / "c.tsv"
+    t.write_text("#mode\tcoupling\narray\tX\tc1\t0\t1000\narray\tY\tc2\t0\t1000\npair\tX\tY\t0.1\t0\n")
+    iv, rate, ref = ra.load_array_laws(t, ["c1", "c2"])
+    assert ref is None and rate[0, 1] == 0.1
+    laws = ra.Laws.__new__(ra.Laws)
+    laws.mode = "full"; laws.names = ["c1", "c2"]; laws.array_laws = None
+    laws.ps = lambda c1, p1, r1, c2, p2, r2: np.where(c1 == 0, 4.0, 9.0)      # M_X = 4, M_Y = 9 (constant inside)
+    laws.density_of = lambda c1, p1, c2, p2: np.ones(len(c1))
+    laws.calibrate_array_laws(t, n=50)
+    out = laws.propensity(np.array([0]), np.array([10]), np.array([2]), np.array([1]), np.array([10]), np.array([2]))
+    assert abs(out[0] - 0.1 * 6.0) < 1e-9                                      # 0.1 x sqrt(4 x 9)

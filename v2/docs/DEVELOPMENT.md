@@ -1946,3 +1946,23 @@ identical output (bench md5 736faba2...), lookup 42 -> 29 s, bench 157 -> 150 s 
 - **--align_preset** very-sensitive-local (default) | sensitive-local: x1.75 faster, ~1.4-1.8 % of the ambiguous reads
   classified unique (second site not found), half caught by --verify_unique; a stricter MAPQ does not recover them
   (MAPQ 40: 0.3-0.8 % left, +11-15 % unique reads sent to the re-attribution). Default unchanged.
+
+### Full run v5 = REFERENCE version (2026-12-07)
+
+- **Run v5** (RSG5 full_run_v5, code 95140dc, launched 2026-12-04): v4 + `--bin_miss_points auto` (calibrated 4.62) +
+  numba lookup / `--fast_dir`; 16 h 47 (v4 17 h 51), 26.1 GB max; 134.1 M pairs placed, 0.19 M unplaced. Chosen as the
+  reference version of hicberg 2.0 (user, 2026-12-07).
+- **Validation by discriminant read pairs** (pairs whose two reads carry 31-mers of a single satellite array; counts
+  corrected for mis-assignment by simulation; EVO human/discriminant_pairs/, RSG5 full_run_v5/discriminant_compare/):
+  coupling R = C(X, Y) / sqrt(C(X, X) C(Y, Y)) between 26 pairs of HSat1A / HSat1B / HSat3 arrays, map / measure:
+  inter median 1.04, mean |log2| 1.00 (v4: 0.32 / 2.32; noise alone ~0.60). 12 / 26 pairs within the noise (incl. the
+  HSat3 chr9 x chr15 control, +9 %). Remaining contradictions = one phenomenon: HSat1A reads of the acrocentric short arms
+  that the sequence cannot assign fold inter into intra: chr13 x chr21 / chr22 inter x0.25-0.55, intra between arrays of
+  one chromosome x2.1-4.2 (chr13 HSat1A #1 x #2 rectangle x2.1); plus tiny cross-family leaks (absolute 0.001).
+- **Attempts to correct the rest** (pilot 20 M, RSG5 pilot_abundance/; run v6): `--density_blocks` (run v6, factors fit
+  on 2 thirds of the discriminant pairs, evaluated on the third: blocks mean |log2| 0.98 -> 0.88, real but small: the
+  density is only one term of the competition); `--array_laws` rates anchored on one reference pair (rectangle -30 %, but
+  some pairs over-corrected x3); `--array_laws` coupling mode (W = R x sqrt(M_X M_Y), this commit): WORSE, over-correction
+  x2 incl. the HSat3 control (the map does not respond linearly to the weights: part of the within-array contacts come
+  from reads placed without competition). All kept as options, OFF by default. A light iteration (re-placing only the
+  pairs touching the satellite arrays) is the open way (A_FAIRE_PLUS_TARD.txt, A15).

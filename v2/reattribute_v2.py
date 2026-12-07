@@ -232,10 +232,14 @@ def load_array_laws(path, names):
     label_x, label_y, rate (contacts per pair of assembly positions, arbitrary unit), ref (1 for the reference pair).
     Returns (intervals {code: (starts, ends, ids)}, rate matrix [n, n] with NaN where unmeasured, (id_x, id_y) of
     the reference pair).
+    A line "#mode<TAB>coupling" (2026-12-07) marks a table of measured COUPLINGS R(X, Y) = T(X, Y) / sqrt(T(X, X) T(Y, Y))
+    instead of rates (no reference pair): see Laws.calibrate_array_laws. Then the reference is None.
     """
     code = {c: i for i, c in enumerate(names)}
-    arrays, pairs = [], []
+    arrays, pairs, coupling = [], [], False
     for line in open(path):
+        if line.startswith("#mode") and "coupling" in line:
+            coupling = True
         if not line.strip() or line.startswith("#"):
             continue
         f = line.rstrip("\n").split("\t")
@@ -259,9 +263,9 @@ def load_array_laws(path, names):
         rate[ids[x], ids[y]] = rate[ids[y], ids[x]] = v
         if is_ref:
             ref = (ids[x], ids[y])
-    if ref is None:
+    if ref is None and not coupling:
         raise ValueError(f"no reference pair in {path}")
-    return iv, rate, ref
+    return iv, rate, (None if coupling else ref)
 
 
 def _interval_ids(iv, c, p, default=-1):
@@ -348,12 +352,27 @@ class Laws:
         reconstructed by the model, e.g. human HSat3 chr9 x chr15: map and discriminant pairs agree) / its measured
         rate. The propensity of a combination whose ends lie in two different measured arrays is then kappa x rate.
         """
-        iv, rate, (rx, ry) = load_array_laws(path, self.names)
+        iv, rate, ref = load_array_laws(path, self.names)
         rng = np.random.default_rng(seed)
         pos = {}
         for c, (s, e, ids) in iv.items():
             for a, b, i in zip(s, e, ids):
                 pos[int(i)] = (c, int(a), int(b))
+        if ref is None:
+            # coupling table (2026-12-07): W(X, Y) = R(X, Y) x sqrt(M_X M_Y), M_X = mean propensity of the model for
+            # position pairs inside X (uniform pairs, same chromosome). Each pair is anchored on its own arrays'
+            # within-array level (the measured coupling does not depend on detection, length or abundance), not on
+            # one reference pair (the rate table over-corrected some HSat1A pairs x3 on the pilot).
+            M = np.full(len(rate), np.nan)
+            for i in np.flatnonzero(np.isfinite(rate).any(1)):
+                c, a, b = pos[int(i)]
+                p1 = rng.integers(a, b, n) + 1; p2 = rng.integers(a, b, n) + 1
+                m = self.propensity(np.full(n, c), p1, np.full(n, 2), np.full(n, c), p2, np.full(n, 2))
+                m = m[np.isfinite(m) & (p1 != p2)]
+                M[i] = float(np.mean(m)) if len(m) else np.nan
+            self.array_laws = (iv, rate * np.sqrt(np.outer(M, M)))
+            return M
+        rx, ry = ref
         (cx, ax, bx), (cy, ay, by) = pos[rx], pos[ry]
         p1 = rng.integers(ax, bx, n) + 1; p2 = rng.integers(ay, by, n) + 1
         m = self.propensity(np.full(n, cx), p1, np.full(n, 2), np.full(n, cy), p2, np.full(n, 2))
